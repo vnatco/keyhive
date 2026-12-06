@@ -20,8 +20,8 @@ const SecurityPage = {
         strongPasswords: 0
     },
 
-    // Track if breach check is in progress
-    _breachCheckInProgress: false,
+    // Incremented per background breach run; an older run stops when it changes
+    _breachRunId: 0,
 
     /**
      * Initialize the security page
@@ -250,13 +250,16 @@ const SecurityPage = {
         try {
             let items = [];
 
+            let tree = null;
             if (typeof Vault !== 'undefined' && Vault.isUnlocked) {
                 items = await Vault.getItems() || [];
+                tree = SearchUtils.folderTree(await LocalDB.getAll(LocalDB.STORES.FOLDERS));
             }
 
-            // Filter: only password items with folder_id (not abandoned)
+            // Filter: only password items whose folder chain is intact and not in
+            // the trash (items inside a trashed folder/vault are not themselves trashed)
             const passwordItems = items.filter(i =>
-                i.item_type === 'password' && i.folder_id !== null && i.folder_id !== undefined
+                i.item_type === 'password' && tree && tree.isLive(i.folder_id)
             );
 
             if (passwordItems.length === 0) {
@@ -414,11 +417,14 @@ const SecurityPage = {
     /**
      * Run breach checks in background and update UI as results come in
      * Also persists breach results back to the vault
+     *
+     * Each call supersedes the previous one: a newer analysis (or leaving the
+     * page / locking the vault) makes the older loop stop at its next step.
      * @param {Array} items - Items to check [{item, password}]
      */
     async runBackgroundBreachCheck(items) {
-        if (this._breachCheckInProgress) return;
-        this._breachCheckInProgress = true;
+        const runId = ++this._breachRunId;
+        const isCurrent = () => runId === this._breachRunId && this.isPageActive();
 
         // Show checking indicator
         const checkingEl = document.querySelector('#statBreached .breach-checking');
@@ -430,8 +436,15 @@ const SecurityPage = {
             let newBreachesFound = 0;
 
             for (const { item, password } of items) {
+                if (!isCurrent()) return;
+
                 try {
                     const result = await BreachChecker.check(password);
+                    if (!isCurrent()) return;
+
+                    // Failed lookup: unknown, not "clean". Leave the item unchecked
+                    // so the next analysis retries it.
+                    if (result.error) continue;
 
                     if (result.breached) {
                         newBreachesFound++;
@@ -453,43 +466,68 @@ const SecurityPage = {
                         this.recalculateAndUpdateScore();
                     }
 
-                    // Persist breach result to vault (update item with _breach field)
-                    if (typeof Vault !== 'undefined' && result.count !== undefined) {
-                        try {
-                            const updatedData = {
-                                ...item.data,
-                                _breach: {
-                                    count: result.count,
-                                    checked_at: result.checkedAt
-                                }
-                            };
-                            await Vault.updateItem(item.id, updatedData, item.folder_id);
-                        } catch (saveError) {
-                            console.warn('[SecurityPage] Failed to persist breach data:', saveError);
-                        }
-                    }
-
-                    // Small delay to avoid rate limiting
-                    await new Promise(r => setTimeout(r, 150));
+                    await this.persistBreachResult(item.id, password, result);
 
                 } catch (checkError) {
                     console.warn('[SecurityPage] Breach check failed for item:', item.id, checkError);
+                } finally {
+                    // Small delay to avoid rate limiting
+                    await new Promise(r => setTimeout(r, 150));
                 }
             }
 
             // If new breaches found, show notification
-            if (newBreachesFound > 0) {
+            if (newBreachesFound > 0 && isCurrent()) {
                 if (typeof Toast !== 'undefined') {
                     Toast.warning(`Found ${newBreachesFound} breached password${newBreachesFound > 1 ? 's' : ''}`);
                 }
             }
 
         } finally {
-            this._breachCheckInProgress = false;
+            // A superseding run owns the indicator now
+            if (runId === this._breachRunId) {
+                if (checkingEl) checkingEl.style.display = 'none';
+                if (countEl) countEl.style.display = 'inline';
+            }
+        }
+    },
 
-            // Hide checking indicator
-            if (checkingEl) checkingEl.style.display = 'none';
-            if (countEl) countEl.style.display = 'inline';
+    /**
+     * Whether the security page is the visible page and the vault is unlocked
+     * @returns {boolean}
+     */
+    isPageActive() {
+        return typeof Vault !== 'undefined' && Vault.isUnlocked &&
+            !!document.querySelector('.page[data-page="security"].active');
+    },
+
+    /**
+     * Persist a breach result onto the CURRENT stored copy of an item.
+     * The item is re-read right before writing so edits made while the check
+     * was running are kept; only `_breach` is changed. If the password changed
+     * in the meantime the result describes the old password and is dropped.
+     * @param {string} itemId
+     * @param {string} checkedPassword - The password the result was computed for
+     * @param {Object} result - BreachChecker.check() result (never an errored one)
+     */
+    async persistBreachResult(itemId, checkedPassword, result) {
+        if (typeof Vault === 'undefined') return;
+        try {
+            const current = await Vault.getItem(itemId);
+            if (!current || current.deleted_at) return;
+
+            const data = current.data || {};
+            if (data.password !== checkedPassword) return;
+
+            await Vault.updateItem(itemId, {
+                ...data,
+                _breach: {
+                    count: result.count,
+                    checked_at: result.checkedAt
+                }
+            });
+        } catch (saveError) {
+            console.warn('[SecurityPage] Failed to persist breach data:', saveError);
         }
     },
 

@@ -6,8 +6,7 @@
  *   - Resize to 32x32 PNG, return as base64 data URI
  *
  * The API endpoint is unauthenticated (public favicon data) so both
- * cloud and local users can use it. Only writing to the cache (POST)
- * requires authentication.
+ * cloud and local users can use it. Only the server writes to the cache.
  *
  * Previously, client-side fetching was attempted using Image elements
  * and third-party favicon services (Google, icon.horse, faviconkit),
@@ -32,15 +31,6 @@ const FaviconFetcher = {
             // The endpoint is unauthenticated - works for both cloud and local users
             const data = await ApiClient.get(`/icons?domain=${encodeURIComponent(domain)}`);
             if (data.success && data.data?.icon) {
-                // Cache result for cloud users (POST requires auth, will silently fail for local users)
-                const isCloud = localStorage.getItem('keyhive_mode') !== 'local';
-                if (isCloud && typeof ApiClient !== 'undefined') {
-                    try {
-                        await ApiClient.post('/icons', { domain, icon_data: data.data.icon });
-                    } catch (e) {
-                        // Cache write failure is non-critical
-                    }
-                }
                 return data.data.icon;
             }
 

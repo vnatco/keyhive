@@ -356,28 +356,7 @@ const AddEditPage = {
                 </button>
                 <div class="collapsible-content" id="advancedTOTPContent" style="display: none;">
                     <div class="form-row">
-                        <div class="form-group">
-                            <label class="form-label" for="itemAlgorithm">Algorithm</label>
-                            <select class="form-input form-select" id="itemAlgorithm" name="algorithm">
-                                <option value="SHA1" selected>SHA1</option>
-                                <option value="SHA256">SHA256</option>
-                                <option value="SHA512">SHA512</option>
-                            </select>
-                        </div>
-                        <div class="form-group">
-                            <label class="form-label" for="itemDigits">Digits</label>
-                            <select class="form-input form-select" id="itemDigits" name="digits">
-                                <option value="6" selected>6</option>
-                                <option value="8">8</option>
-                            </select>
-                        </div>
-                        <div class="form-group">
-                            <label class="form-label" for="itemPeriod">Period</label>
-                            <select class="form-input form-select" id="itemPeriod" name="period">
-                                <option value="30" selected>30 sec</option>
-                                <option value="60">60 sec</option>
-                            </select>
-                        </div>
+                        ${this.renderTotpSettingSelects('item')}
                     </div>
                 </div>
             </div>
@@ -593,6 +572,10 @@ const AddEditPage = {
             addFieldMenu?.classList.remove('open');
         });
 
+        // TOTP algorithm/digits/period dropdowns
+        const itemForm = document.getElementById('itemForm');
+        if (itemForm) this.initTotpSettingSelects(itemForm);
+
         // Advanced TOTP toggle
         document.getElementById('advancedTOTPToggle')?.addEventListener('click', () => {
             const content = document.getElementById('advancedTOTPContent');
@@ -644,7 +627,7 @@ const AddEditPage = {
                 this.setInputValue('itemWebsiteUrl', data.website_url);
                 this.setInputValue('itemPassword', data.password);
                 this.setInputValue('itemUsername', data.username);
-                this.setInputValue('itemTags', (data.tags || []).join(', '));
+                this.setInputValue('itemTags', SearchUtils.normalizeTags(data.tags).join(', '));
                 this.setInputValue('itemNotes', data.notes);
                 break;
             case 'totp':
@@ -654,21 +637,21 @@ const AddEditPage = {
                 this.setInputValue('itemAlgorithm', data.algorithm);
                 this.setInputValue('itemDigits', data.digits);
                 this.setInputValue('itemPeriod', data.period);
-                this.setInputValue('itemTags', (data.tags || []).join(', '));
+                this.setInputValue('itemTags', SearchUtils.normalizeTags(data.tags).join(', '));
                 break;
             case 'note':
                 this.setInputValue('itemLabel', data.label);
                 this.setInputValue('itemContent', data.content);
-                this.setInputValue('itemTags', (data.tags || []).join(', '));
+                this.setInputValue('itemTags', SearchUtils.normalizeTags(data.tags).join(', '));
                 break;
             case 'website':
                 this.setInputValue('itemLabel', data.label);
                 this.setInputValue('itemContent', data.content);
-                this.setInputValue('itemTags', (data.tags || []).join(', '));
+                this.setInputValue('itemTags', SearchUtils.normalizeTags(data.tags).join(', '));
                 break;
             case 'file':
                 this.setInputValue('itemName', data.name);
-                this.setInputValue('itemTags', (data.tags || []).join(', '));
+                this.setInputValue('itemTags', SearchUtils.normalizeTags(data.tags).join(', '));
                 // Show existing file info
                 break;
         }
@@ -699,7 +682,7 @@ const AddEditPage = {
                 this.setInputValue('itemWebsiteUrl', data.website_url);
                 this.setInputValue('itemPassword', data.password);
                 this.setInputValue('itemUsername', data.username);
-                this.setInputValue('itemTags', (data.tags || []).join(', '));
+                this.setInputValue('itemTags', SearchUtils.normalizeTags(data.tags).join(', '));
                 this.setInputValue('itemNotes', data.notes);
                 break;
             case 'totp':
@@ -709,21 +692,21 @@ const AddEditPage = {
                 this.setInputValue('itemAlgorithm', data.algorithm);
                 this.setInputValue('itemDigits', data.digits);
                 this.setInputValue('itemPeriod', data.period);
-                this.setInputValue('itemTags', (data.tags || []).join(', '));
+                this.setInputValue('itemTags', SearchUtils.normalizeTags(data.tags).join(', '));
                 break;
             case 'note':
                 this.setInputValue('itemLabel', data.label);
                 this.setInputValue('itemContent', data.content);
-                this.setInputValue('itemTags', (data.tags || []).join(', '));
+                this.setInputValue('itemTags', SearchUtils.normalizeTags(data.tags).join(', '));
                 break;
             case 'website':
                 this.setInputValue('itemLabel', data.label);
                 this.setInputValue('itemContent', data.content);
-                this.setInputValue('itemTags', (data.tags || []).join(', '));
+                this.setInputValue('itemTags', SearchUtils.normalizeTags(data.tags).join(', '));
                 break;
             case 'file':
                 this.setInputValue('itemName', data.name);
-                this.setInputValue('itemTags', (data.tags || []).join(', '));
+                this.setInputValue('itemTags', SearchUtils.normalizeTags(data.tags).join(', '));
                 break;
         }
 
@@ -747,8 +730,84 @@ const AddEditPage = {
      */
     setInputValue(id, value) {
         const el = document.getElementById(id);
-        if (el && value !== undefined) {
+        if (!el || value === undefined) return;
+        if (el.classList.contains('custom-select')) {
+            this.setCustomSelectValue(el, value);
+        } else {
             el.value = value;
+        }
+    },
+
+    /**
+     * TOTP advanced settings, rendered as custom dropdowns.
+     * Shared by this form and ViewPage's attach-2FA popup.
+     */
+    TOTP_SETTING_SELECTS: [
+        { key: 'algorithm', label: 'Algorithm', fallback: 'SHA1',
+            options: [['SHA1', 'SHA1'], ['SHA256', 'SHA256'], ['SHA512', 'SHA512']] },
+        { key: 'digits', label: 'Digits', fallback: '6',
+            options: [['6', '6'], ['8', '8']] },
+        { key: 'period', label: 'Period', fallback: '30',
+            options: [['30', '30 sec'], ['60', '60 sec']] }
+    ],
+
+    /**
+     * Render the TOTP algorithm/digits/period dropdowns (one .form-group each).
+     * Each carries a hidden input named after its key, so FormData picks it up.
+     * @param {string} idPrefix - Element IDs become `${idPrefix}Algorithm`, etc.
+     * @param {Object} values - Current {algorithm, digits, period}; missing/unknown -> default
+     * @returns {string}
+     */
+    renderTotpSettingSelects(idPrefix, values = {}) {
+        return this.TOTP_SETTING_SELECTS.map(({ key, label, fallback, options }) => {
+            const id = idPrefix + key.charAt(0).toUpperCase() + key.slice(1);
+            const wanted = values[key] === undefined || values[key] === null ? fallback : String(values[key]);
+            const current = options.some(([v]) => v === wanted) ? wanted : fallback;
+            const currentLabel = options.find(([v]) => v === current)[1];
+
+            return `
+                <div class="form-group">
+                    <label class="form-label" id="${id}Label">${label}</label>
+                    <div class="custom-select custom-select-full" id="${id}" data-value="${current}">
+                        <input type="hidden" name="${key}" value="${current}">
+                        <button class="custom-select-trigger" type="button" aria-labelledby="${id}Label">
+                            <span class="custom-select-value">${currentLabel}</span>
+                            <svg class="custom-select-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <polyline points="6 9 12 15 18 9"></polyline>
+                            </svg>
+                        </button>
+                        <div class="custom-select-dropdown">
+                            ${options.map(([v, l]) => `<button type="button" class="custom-select-option${v === current ? ' active' : ''}" data-value="${v}">${l}</button>`).join('')}
+                        </div>
+                    </div>
+                </div>
+            `;
+        }).join('');
+    },
+
+    /**
+     * Wire up the dropdowns rendered by renderTotpSettingSelects()
+     * @param {HTMLElement} container
+     */
+    initTotpSettingSelects(container) {
+        CustomSelect.init(container, (selectId, value) => {
+            const select = container.querySelector(`#${selectId}`);
+            if (select) this.setCustomSelectValue(select, value);
+        });
+    },
+
+    /**
+     * Set a custom dropdown's value and mirror it into its hidden form input,
+     * firing `change` so form change tracking notices it
+     * @param {HTMLElement} select - .custom-select element
+     * @param {string|number} value
+     */
+    setCustomSelectValue(select, value) {
+        CustomSelect.setValue(select, String(value));
+        const input = select.querySelector('input[type="hidden"]');
+        if (input && input.value !== select.dataset.value) {
+            input.value = select.dataset.value;
+            input.dispatchEvent(new Event('change', { bubbles: true }));
         }
     },
 
@@ -780,13 +839,27 @@ const AddEditPage = {
     },
 
     /**
+     * Generate a password with the generator page's saved options. Options that
+     * cannot be satisfied (e.g. minimums longer than the length) show a toast
+     * instead of throwing.
+     * @returns {string} '' when nothing could be generated
+     */
+    _generateFromSavedOptions() {
+        if (typeof PasswordGenerator === 'undefined') return '';
+        const options = (typeof GeneratorPage !== 'undefined') ? GeneratorPage.options : {};
+        const problem = PasswordGenerator.validate(options);
+        if (problem) {
+            Toast.error(`${problem}. Adjust it in the Generator.`);
+            return '';
+        }
+        return PasswordGenerator.generate(options);
+    },
+
+    /**
      * Open password generator
      */
     openPasswordGenerator() {
-        const options = (typeof GeneratorPage !== 'undefined') ? GeneratorPage.options : {};
-        const password = (typeof PasswordGenerator !== 'undefined')
-            ? PasswordGenerator.generate(options)
-            : '';
+        const password = this._generateFromSavedOptions();
         if (!password) return;
 
         const input = document.getElementById('itemPassword');
@@ -862,6 +935,9 @@ const AddEditPage = {
      * @param {boolean} isInitialLoad - If true, don't mark as changed (used when loading existing data)
      */
     addCustomField(type, label, value = '', isInitialLoad = false) {
+        // Older Nextcloud imports stored secret fields as type 'password'; edit
+        // (and from now on save) them as the 'secret' type the app understands
+        if (type === 'password') type = 'secret';
         const list = document.getElementById('customFieldsList');
         if (!list) return;
 
@@ -943,10 +1019,7 @@ const AddEditPage = {
         const fieldEl = document.getElementById(fieldId);
         if (!fieldEl) return;
 
-        const options = (typeof GeneratorPage !== 'undefined') ? GeneratorPage.options : {};
-        const password = (typeof PasswordGenerator !== 'undefined')
-            ? PasswordGenerator.generate(options)
-            : '';
+        const password = this._generateFromSavedOptions();
         if (!password) return;
 
         const input = fieldEl.querySelector('.custom-field-input');
@@ -1293,7 +1366,7 @@ const AddEditPage = {
                     website_url: data.website_url || '',
                     password: data.password || '',
                     username: data.username || '',
-                    tags: data.tags ? data.tags.split(',').map(t => t.trim()).filter(t => t) : [],
+                    tags: SearchUtils.normalizeTags(data.tags),
                     notes: data.notes || '',
                     custom_fields: this.collectCustomFields(),
                     custom_icon: this.customIcon
@@ -1305,6 +1378,13 @@ const AddEditPage = {
                 }
                 if (existingData.attached_file) {
                     itemData.attached_file = existingData.attached_file;
+                }
+
+                // Duplicating keeps the attached 2FA (it is plain data). Not the attached
+                // file: its content is stored under the ORIGINAL item's ID, so a copied
+                // reference would point at a file the duplicate does not own.
+                if (this.mode === 'add' && this.prefillData?.attached_totp) {
+                    itemData.attached_totp = this.prefillData.attached_totp;
                 }
                 break;
             case 'totp':
@@ -1318,7 +1398,7 @@ const AddEditPage = {
                     algorithm: data.algorithm || 'SHA1',
                     digits: parseInt(data.digits) || 6,
                     period: parseInt(data.period) || 30,
-                    tags: data.tags ? data.tags.split(',').map(t => t.trim()).filter(t => t) : []
+                    tags: SearchUtils.normalizeTags(data.tags)
                 };
                 break;
             case 'note':
@@ -1326,7 +1406,7 @@ const AddEditPage = {
                     type: 'note',
                     label: data.label,
                     content: data.content || '',
-                    tags: data.tags ? data.tags.split(',').map(t => t.trim()).filter(t => t) : []
+                    tags: SearchUtils.normalizeTags(data.tags)
                 };
                 break;
             case 'website':
@@ -1347,7 +1427,7 @@ const AddEditPage = {
                     label: data.label,
                     content: data.content,
                     custom_icon: this.customIcon,
-                    tags: data.tags ? data.tags.split(',').map(t => t.trim()).filter(t => t) : []
+                    tags: SearchUtils.normalizeTags(data.tags)
                 };
                 break;
             case 'file':
@@ -1358,12 +1438,14 @@ const AddEditPage = {
                 // For new items, file is required
                 if (this.mode === 'add' && !file) {
                     Toast.error('Please select a file');
+                    this.setSaveLoading(false);
                     return;
                 }
 
                 // Check file size (10MB limit)
                 if (file && file.size > 10 * 1024 * 1024) {
                     Toast.error('File exceeds maximum size of 10MB');
+                    this.setSaveLoading(false);
                     return;
                 }
 
@@ -1373,7 +1455,7 @@ const AddEditPage = {
                     original_name: file?.name || this.item?.data?.original_name || data.name,
                     mime_type: file?.type || this.item?.data?.mime_type || 'application/octet-stream',
                     size: file?.size || this.item?.data?.size || 0,
-                    tags: data.tags ? data.tags.split(',').map(t => t.trim()).filter(t => t) : []
+                    tags: SearchUtils.normalizeTags(data.tags)
                 };
 
                 // Store file for upload after item creation

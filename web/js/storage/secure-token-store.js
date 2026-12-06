@@ -25,6 +25,21 @@ const SecureTokenStore = {
     async init() {
         // Only Electron has secureStorage via electronAPI
         if (typeof window.electronAPI !== 'undefined' && window.electronAPI.secureStorage) {
+            // OS encryption can be unavailable (e.g. Linux without a keyring): then
+            // every write fails, and migrating would delete the only copy of the
+            // tokens. Keep using localStorage in that case.
+            let available = false;
+            try {
+                const probe = await window.electronAPI.secureStorage.get('refresh_token');
+                available = !!probe?.success;
+            } catch (e) {
+                available = false;
+            }
+            if (!available) {
+                console.warn('[SecureTokenStore] OS encryption unavailable, using localStorage');
+                return;
+            }
+
             this._useSecure = true;
             await this._loadFromSecure();
             // Migrate any tokens left in localStorage from before this feature

@@ -444,50 +444,55 @@ function createWindow() {
     // SECURITY: Block dangerous keyboard shortcuts
     // ============================================================
     mainWindow.webContents.on('before-input-event', (event, input) => {
+        // Cmd on macOS plays the role of Ctrl: checking only Ctrl left every
+        // shortcut below (reload, DevTools, view source...) open on the Mac
+        const mod = input.control || input.meta;
+
         // Block refresh (Ctrl+R, Ctrl+Shift+R, F5)
         if (input.key === 'F5' ||
-            (input.control && (input.key === 'r' || input.key === 'R'))) {
+            (mod && (input.key === 'r' || input.key === 'R'))) {
             event.preventDefault();
             return;
         }
 
-        // Block DevTools (Ctrl+Shift+I, Ctrl+Shift+J, F12)
+        // Block DevTools (Ctrl+Shift+I, Ctrl+Shift+J, F12, and Cmd+Option+I/J on macOS)
         if (input.key === 'F12' ||
-            (input.control && input.shift && (input.key === 'I' || input.key === 'i')) ||
-            (input.control && input.shift && (input.key === 'J' || input.key === 'j'))) {
+            (mod && input.alt && (input.key === 'I' || input.key === 'i' || input.key === 'J' || input.key === 'j')) ||
+            (mod && input.shift && (input.key === 'I' || input.key === 'i')) ||
+            (mod && input.shift && (input.key === 'J' || input.key === 'j'))) {
             event.preventDefault();
             return;
         }
 
         // Block View Source (Ctrl+U)
-        if (input.control && (input.key === 'u' || input.key === 'U')) {
+        if (mod && (input.key === 'u' || input.key === 'U')) {
             event.preventDefault();
             return;
         }
 
         // Block address bar / URL navigation (Ctrl+L, Alt+D, F6)
         if (input.key === 'F6' ||
-            (input.control && (input.key === 'l' || input.key === 'L')) ||
+            (mod && (input.key === 'l' || input.key === 'L')) ||
             (input.alt && (input.key === 'd' || input.key === 'D'))) {
             event.preventDefault();
             return;
         }
 
         // Block print (Ctrl+P)
-        if (input.control && (input.key === 'p' || input.key === 'P')) {
+        if (mod && (input.key === 'p' || input.key === 'P')) {
             event.preventDefault();
             return;
         }
 
         // Block find (Ctrl+F, Ctrl+G) — not a web browser
-        if (input.control && !input.shift && (input.key === 'f' || input.key === 'F' ||
+        if (mod && !input.shift && (input.key === 'f' || input.key === 'F' ||
             input.key === 'g' || input.key === 'G')) {
             event.preventDefault();
             return;
         }
 
         // Block zoom (Ctrl+Plus, Ctrl+Minus, Ctrl+0)
-        if (input.control && (input.key === '+' || input.key === '-' || input.key === '=' || input.key === '0')) {
+        if (mod && (input.key === '+' || input.key === '-' || input.key === '=' || input.key === '0')) {
             event.preventDefault();
             return;
         }
@@ -747,7 +752,8 @@ app.whenReady().then(() => {
         const normalizedPath = path.normalize(filePath);
         const wwwDir = path.join(__dirname, 'www');
         
-        if (!normalizedPath.startsWith(wwwDir)) {
+        // Trailing separator: a sibling such as www2/ must not pass the prefix check
+        if (normalizedPath !== wwwDir && !normalizedPath.startsWith(wwwDir + path.sep)) {
             console.error('[Security] Path traversal attempt blocked:', url);
             callback({ error: -6 }); // net::ERR_FILE_NOT_FOUND
             return;

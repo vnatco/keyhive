@@ -1845,7 +1845,7 @@ const HomePage = {
     renderPasswordCard(item, data) {
         const name = data.name || 'Untitled';
         const username = data.username || '';
-        const website = data.website || '';
+        const website = data.website_url || '';
         const customIcon = data.custom_icon || null;
         const attachedTotp = data.attached_totp || null;
 
@@ -2173,7 +2173,8 @@ const HomePage = {
      * Initialize card click events
      */
     initCardEvents() {
-        const cards = document.querySelectorAll('.card');
+        // Scoped to the home list: SearchPage renders .card elements too and binds its own
+        const cards = document.querySelectorAll('#cardsList .card');
 
         cards.forEach(card => {
             // Click event
@@ -2258,8 +2259,8 @@ const HomePage = {
      * Handle touch start (for long press drag)
      */
     handleTouchStart(e, card) {
-        // Only allow drag in custom sort mode
-        if (!this.isDragEnabled()) return;
+        // Only allow drag in custom sort mode, unfiltered
+        if (!this.isDragEnabled({ cards: true })) return;
 
         // Don't start drag if touching action buttons
         if (e.target.closest('[data-action]') || e.target.closest('.card-actions')) {
@@ -2321,8 +2322,8 @@ const HomePage = {
      * Handle drag start (mouse)
      */
     handleDragStart(e, card) {
-        // Only allow drag in custom sort mode
-        if (!this.isDragEnabled()) return;
+        // Only allow drag in custom sort mode, unfiltered
+        if (!this.isDragEnabled({ cards: true })) return;
 
         // Only left click
         if (e.button !== 0) return;
@@ -3272,13 +3273,25 @@ const HomePage = {
         document.body.appendChild(popup);
         requestAnimationFrame(() => popup.classList.add('active'));
 
+        // The preview's object URL (decrypted content); revoked on close, on image
+        // load/error, and never created if the popup closed while downloading
+        let objectUrl = null;
+        let closed = false;
+        const revokeObjectUrl = () => {
+            if (objectUrl) {
+                URL.revokeObjectURL(objectUrl);
+                objectUrl = null;
+            }
+        };
+        const createObjectUrl = (content) => {
+            objectUrl = URL.createObjectURL(new Blob([content], { type: mimeType }));
+            return objectUrl;
+        };
+
         const close = () => {
+            closed = true;
             popup.classList.remove('active');
-            // Revoke any object URLs (audio, pdf) before removing
-            const audio = popup.querySelector('audio[src]');
-            if (audio) URL.revokeObjectURL(audio.src);
-            const iframe = popup.querySelector('iframe[src]');
-            if (iframe) URL.revokeObjectURL(iframe.src);
+            revokeObjectUrl();
             setTimeout(() => popup.remove(), 300);
         };
 
@@ -3290,6 +3303,7 @@ const HomePage = {
         // Load and display preview
         try {
             const result = await Vault.downloadFile(item.id);
+            if (closed) return;
             if (!result || !result.content) {
                 throw new Error('File content not available');
             }
@@ -3297,24 +3311,25 @@ const HomePage = {
             const previewBody = popup.querySelector('.file-preview-body');
 
             if (isImage) {
-                const blob = new Blob([result.content], { type: mimeType });
-                const url = URL.createObjectURL(blob);
+                const url = createObjectUrl(result.content);
                 previewBody.innerHTML = `
                     <div class="file-preview-image">
-                        <img src="${url}" alt="${Utils.escapeHtml(originalName)}" onload="window.URL.revokeObjectURL(this.src)">
+                        <img src="${url}" alt="${Utils.escapeHtml(originalName)}">
                     </div>
                 `;
+                // A decoded image no longer needs its URL
+                const img = previewBody.querySelector('img');
+                img.addEventListener('load', revokeObjectUrl, { once: true });
+                img.addEventListener('error', revokeObjectUrl, { once: true });
             } else if (isPdf) {
-                const blob = new Blob([result.content], { type: mimeType });
-                const url = URL.createObjectURL(blob);
+                const url = createObjectUrl(result.content);
                 previewBody.innerHTML = `
                     <div class="file-preview-pdf">
                         <iframe src="${url}" type="application/pdf"></iframe>
                     </div>
                 `;
             } else if (isAudio) {
-                const blob = new Blob([result.content], { type: mimeType });
-                const url = URL.createObjectURL(blob);
+                const url = createObjectUrl(result.content);
                 previewBody.innerHTML = `
                     <div class="file-preview-audio">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="48" height="48">
@@ -3338,6 +3353,8 @@ const HomePage = {
             }
         } catch (error) {
             console.error('Failed to load preview:', error);
+            revokeObjectUrl();
+            if (closed) return;
             const previewBody = popup.querySelector('.file-preview-body');
             previewBody.innerHTML = `
                 <div class="file-preview-unavailable">
@@ -3821,12 +3838,22 @@ const HomePage = {
 
     /**
      * Check if drag reordering is enabled
+     * @param {Object} [opts]
+     * @param {boolean} [opts.cards=false] - Reordering item cards (the type filter applies to them only)
      * @returns {boolean}
      */
-    isDragEnabled() {
+    isDragEnabled({ cards = false } = {}) {
         // Disable drag while cloud mode is temporarily offline (can't sync order changes)
         // Local mode always allows drag (saves to IndexedDB, no server sync needed)
         if (typeof Vault !== 'undefined' && Vault.isOffline() && LocalDB.getMode() !== 'local') {
+            return false;
+        }
+        // While a search or type filter hides some entries, the saved order would
+        // renumber only the visible ones and scramble the hidden ones
+        if (this.searchQuery && this.searchQuery.length >= 2) {
+            return false;
+        }
+        if (cards && this.currentFilter !== 'all') {
             return false;
         }
         return this.sortBy === 'custom';

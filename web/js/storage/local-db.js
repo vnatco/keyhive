@@ -936,11 +936,23 @@ const LocalDB = {
         const existing = await this.getPendingChangeForEntity(entityType, entityId);
 
         if (existing) {
-            // If already has a create, keep it as create with new data
+            // Updates are often partial (just folder_id, just deleted_at, ...), so they
+            // are MERGED into the queued payload. Replacing it lost earlier offline
+            // edits and stripped required fields (item_type, parent_folder_id) from
+            // queued creates.
+            const merged = () => {
+                const defined = Object.fromEntries(
+                    Object.entries(data || {}).filter(([, v]) => v !== undefined)
+                );
+                return { ...(existing.data || {}), ...defined };
+            };
+
+            // If already has a create, keep it as create with the merged data
             if (existing.action === 'create' && action === 'update') {
                 return this.put(this.STORES.PENDING_CHANGES, {
                     ...existing,
-                    data,
+                    data: merged(),
+                    key_salt: this._activeKeySalt(),
                     updated_at: DateUtils.now()
                 });
             }
@@ -949,11 +961,12 @@ const LocalDB = {
                 await this.delete(this.STORES.PENDING_CHANGES, existing.id);
                 return null;
             }
-            // Otherwise update the existing pending change
+            // Update after update: merge. Anything else (e.g. delete) replaces.
             return this.put(this.STORES.PENDING_CHANGES, {
                 ...existing,
                 action,
-                data,
+                data: existing.action === 'update' && action === 'update' ? merged() : data,
+                key_salt: this._activeKeySalt(),
                 updated_at: DateUtils.now()
             });
         }
@@ -964,8 +977,17 @@ const LocalDB = {
             entity_id: entityId,
             action,
             data,
+            key_salt: this._activeKeySalt(),
             created_at: DateUtils.now()
         });
+    },
+
+    /**
+     * Salt of the master key the queued ciphertext is under (see Vault.syncPendingChanges).
+     * @private
+     */
+    _activeKeySalt() {
+        return (typeof CryptoAPI !== 'undefined' && CryptoAPI.activeSalt) || null;
     },
 
     /**
@@ -1100,18 +1122,58 @@ const LocalDB = {
     async saveVaultData(vaultData) {
         await this.ensureInit();
 
-        // Clear existing data
-        await this.clear(this.STORES.FOLDERS);
-        await this.clear(this.STORES.ITEMS);
+        // Replace the cache with the server's copy in ONE transaction (a crash can no
+        // longer leave it empty), keeping every record that still has an unsent local
+        // change: the server does not have that change yet, and dropping the record
+        // here lost offline creates and edits.
+        await new Promise((resolve, reject) => {
+            const tx = this.db.transaction(
+                [this.STORES.FOLDERS, this.STORES.ITEMS, this.STORES.PENDING_CHANGES],
+                'readwrite'
+            );
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error || new Error('Vault cache replace aborted'));
 
-        // Save new data
-        // Folders include vaults (root folders with parent_folder_id = null)
-        if (vaultData.folders?.length) {
-            await this.saveFolders(vaultData.folders);
-        }
-        if (vaultData.items?.length) {
-            await this.saveItems(vaultData.items);
-        }
+            const folderStore = tx.objectStore(this.STORES.FOLDERS);
+            const itemStore = tx.objectStore(this.STORES.ITEMS);
+            const now = DateUtils.now();
+
+            const pendingReq = tx.objectStore(this.STORES.PENDING_CHANGES).getAll();
+            pendingReq.onsuccess = () => {
+                const pending = { folders: new Map(), items: new Map() };
+                for (const change of pendingReq.result || []) {
+                    const kind = change.entity_type === 'item' ? 'items'
+                        : (change.entity_type === 'folder' || change.entity_type === 'vault') ? 'folders'
+                        : null; // batch order changes carry no record
+                    if (kind) pending[kind].set(change.entity_id, change.action);
+                }
+
+                const localFoldersReq = folderStore.getAll();
+                const localItemsReq = itemStore.getAll();
+                localItemsReq.onsuccess = () => {
+                    const merge = (serverRecords, localRecords, pendingMap) => {
+                        const result = new Map();
+                        for (const r of serverRecords || []) {
+                            if (pendingMap.get(r.id) !== 'delete') result.set(r.id, r);
+                        }
+                        for (const r of localRecords || []) {
+                            const action = pendingMap.get(r.id);
+                            if (action === 'create' || action === 'update') result.set(r.id, r);
+                        }
+                        return [...result.values()];
+                    };
+
+                    const folders = merge(vaultData.folders, localFoldersReq.result, pending.folders);
+                    const items = merge(vaultData.items, localItemsReq.result, pending.items);
+
+                    folderStore.clear();
+                    itemStore.clear();
+                    for (const f of folders) folderStore.put({ ...f, _localUpdatedAt: f._localUpdatedAt || now });
+                    for (const i of items) itemStore.put({ ...i, _localUpdatedAt: i._localUpdatedAt || now });
+                };
+            };
+        });
 
         // Update sync time
         await this.setLastSyncTime();

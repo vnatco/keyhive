@@ -21,9 +21,19 @@ class BaseImporter {
 
         const localFolderMap = new Map(localData.folders.map(f => [f.id, f]));
         const localItemMap = new Map(localData.items.map(i => [i.id, i]));
+
+        // Content-match index: only items the user can actually see. A trashed item,
+        // or one inside a trashed folder/vault, must not swallow an import as a "duplicate".
+        const localTree = SearchUtils.folderTree(localData.folders);
         const localItemByContent = new Map(
-            localData.items.map(i => [BaseImporter.itemContentKey(i), i])
+            localData.items
+                .filter(i => !i.deleted_at && localTree.isLive(i.folder_id))
+                .map(i => [BaseImporter.itemContentKey(i), i])
         );
+
+        // Items whose folder is not in the import are handled only by the
+        // "import orphaned items" option, never as new items
+        const orphanIds = new Set(BaseImporter.getOrphanedItems(importData, null).map(i => String(i.id)));
 
         // Analyze Folders (including vaults)
         for (const folder of importData.folders || []) {
@@ -76,6 +86,8 @@ class BaseImporter {
                 } else {
                     analysis.items.conflicts.push({ import: item, local });
                 }
+            } else if (orphanIds.has(String(item.id))) {
+                continue;
             } else {
                 const contentKey = BaseImporter.itemContentKey({ item_type: item.item_type, data: importItemData });
                 const duplicate = localItemByContent.get(contentKey);
@@ -83,6 +95,8 @@ class BaseImporter {
                 if (duplicate) {
                     if (BaseImporter.isDataEqual(importItemData, duplicate.data || {})) {
                         analysis.skipped.duplicates.push({ type: 'item', import: item, local: duplicate });
+                    } else if (BaseImporter.isOlder(item, duplicate)) {
+                        analysis.skipped.olderThanLocal.push({ type: 'item', import: item, local: duplicate });
                     } else {
                         analysis.items.conflicts.push({ import: item, local: duplicate });
                     }
@@ -93,6 +107,25 @@ class BaseImporter {
         }
 
         return analysis;
+    }
+
+    /**
+     * Items whose folder_id points at no folder in the import data
+     * @param {Object} data - { folders, items }
+     * @param {string|null} rootFolderId - Target root folder ID (also valid). When null,
+     *        items with folder_id === null are root-level and therefore not orphaned.
+     * @returns {Array}
+     */
+    static getOrphanedItems(data, rootFolderId) {
+        if (!data) return [];
+        const allFolderIds = new Set(data.folders.map(f => String(f.id)));
+        if (rootFolderId) {
+            allFolderIds.add(String(rootFolderId));
+        }
+        return data.items.filter(i => {
+            if (i.folder_id === null && rootFolderId === null) return false;
+            return !allFolderIds.has(String(i.folder_id));
+        });
     }
 
     static isOlder(importItem, localItem) {

@@ -47,6 +47,12 @@ const ReEncryption = {
             App.lock('reencryption');
         }
 
+        // Tracked so a failure between the key switch and the local save can put the
+        // old key back (otherwise new items would be encrypted under a key nobody saved)
+        let oldAuth = null;
+        let keySwitched = false;
+        let localSaved = false;
+
         try {
             // Step 1: Check prerequisites
             this._progress('checking', 0, 'Checking prerequisites...');
@@ -62,6 +68,18 @@ const ReEncryption = {
                     return {
                         success: false,
                         error: 'You must be online to change encryption settings for cloud storage. Please connect to the internet and try again.'
+                    };
+                }
+
+                // Queued offline changes hold ciphertext under the OLD key and are not
+                // re-encrypted; uploading them after the change would store data
+                // nobody can decrypt. They must reach the server first.
+                const pending = typeof LocalDB !== 'undefined' ? await LocalDB.getPendingChanges() : [];
+                if (pending.length > 0) {
+                    if (typeof App !== 'undefined') App.unlock();
+                    return {
+                        success: false,
+                        error: 'Some changes on this device have not synced yet. Wait for them to sync, then try again.'
                     };
                 }
             }
@@ -83,8 +101,18 @@ const ReEncryption = {
                 }
             }
 
-            // Step 2: Get all data from IndexedDB
+            // Step 2: Get all data. Cloud: pull the server copy first, so items other
+            // devices added are re-encrypted too (the server refuses a rotation that
+            // leaves any row out).
             this._progress('loading', 15, 'Loading vault data...');
+            if (!isLocalMode) {
+                try {
+                    await Vault._syncFromServer({ duringLock: true });
+                } catch (e) {
+                    if (typeof App !== 'undefined') App.unlock();
+                    return { success: false, error: 'Could not load your vault from the server. Nothing was changed; please try again.' };
+                }
+            }
             const vaultData = await this._loadAllData();
 
             if (this._aborted) {
@@ -113,6 +141,7 @@ const ReEncryption = {
             // CRITICAL: Save backup before re-encryption (allows recovery if anything fails)
             if (typeof LocalDB !== 'undefined') {
                 const currentAuth = await LocalDB.getOfflineAuth();
+                oldAuth = currentAuth;
                 await LocalDB.saveReencryptionBackup({
                     status: 'in_progress',
                     mode: mode,
@@ -132,11 +161,7 @@ const ReEncryption = {
                 newSalt,
                 newKdf
             );
-
-            if (this._aborted) {
-                if (typeof App !== 'undefined') App.unlock();
-                return { success: false, error: 'Operation cancelled' };
-            }
+            keySwitched = true;
 
             // Step 6: Re-encrypt files with new key
             let reEncryptedFiles = [];
@@ -148,6 +173,7 @@ const ReEncryption = {
             // Step 7: Merge re-encrypted data into IndexedDB
             this._progress('saving', 60, 'Saving re-encrypted data...');
             await this._saveToIndexedDB(reEncryptedData, newSalt, newKdf);
+            localSaved = true;
 
             // Step 8: For cloud mode, sync to server
             if (!isLocalMode) {
@@ -166,29 +192,35 @@ const ReEncryption = {
                     // Sync vault data to server (mode decides endpoint)
                     await this._syncToServer(newSalt, newKdf, reEncryptedData, mode);
 
-                    // Upload re-encrypted files
-                    if (reEncryptedFiles.length > 0) {
-                        this._progress('uploading', 80, `Uploading ${reEncryptedFiles.length} files...`);
-                        await this._uploadReEncryptedFiles(reEncryptedFiles);
-                    }
-
                 } catch (syncError) {
                     console.error('[ReEncryption] Sync failed:', syncError);
-
-                    // CRITICAL: Local data is already re-encrypted but server sync failed
-                    // Try to restore old key first, then fall back to nuclear option
                     this._progress('recovering', 0, 'Sync failed, recovering...');
 
-                    await this._recoverFromSyncFailure(oldPassword);
-
-                    return {
-                        success: false,
-                        error: 'Sync failed. For your safety, you have been logged out. Please log in again with your OLD password. Your server data is intact.'
-                    };
+                    const outcome = await this._resolveSyncFailure(oldPassword, newSalt);
+                    if (outcome !== 'committed') {
+                        if (typeof App !== 'undefined') App.unlock();
+                        return {
+                            success: false,
+                            error: outcome === 'reverted'
+                                ? ((syncError && syncError.status === 409 && syncError.message)
+                                    || 'The change could not be saved to the server. Nothing was changed; your vault key is still the old one.')
+                                : 'Could not confirm whether the change was saved. You have been signed out. Log in and try your NEW vault key first, then the old one.'
+                        };
+                    }
+                    // The server did commit (only the response was lost): carry on.
                 }
             }
 
-            // Step 9: Finalize
+            // Step 9: Upload re-encrypted files. The new key is committed at this point,
+            // so an upload failure is not a sync failure: it must not trigger the
+            // old-key recovery, and it must be reported, never swallowed.
+            let failedFileUploads = [];
+            if (!isLocalMode && reEncryptedFiles.length > 0) {
+                this._progress('uploading', 80, `Uploading ${reEncryptedFiles.length} files...`);
+                failedFileUploads = await this._uploadReEncryptedFiles(reEncryptedFiles);
+            }
+
+            // Step 10: Finalize
             this._progress('finalizing', 95, 'Finalizing...');
 
             // Clear backup - re-encryption completed successfully
@@ -203,14 +235,30 @@ const ReEncryption = {
                 App.unlock();
             }
 
-            return { success: true, newSalt, newKdf };
+            const warning = failedFileUploads.length
+                ? `${failedFileUploads.length} file(s) could not be uploaded with the new encryption and cannot be opened. Re-add them from your own copies.`
+                : null;
+
+            return { success: true, newSalt, newKdf, warning };
 
         } catch (error) {
             console.error('[ReEncryption] Error:', error);
 
+            // Failed after the worker switched to the new key but before anything was
+            // saved: local data is still under the old key, so the old key goes back.
+            let keyRestored = true;
+            if (keySwitched && !localSaved) {
+                keyRestored = await this._restoreOldKey(oldPassword, oldAuth);
+                if (typeof LocalDB !== 'undefined') {
+                    await LocalDB.clearReencryptionBackup().catch(() => {});
+                }
+            }
+
             // Clear re-encryption lock and resume sync
             if (typeof App !== 'undefined') {
                 App.unlock();
+                // Could not prove the old key: lock rather than keep writing with a wrong one
+                if (!keyRestored) App.lockVault();
             }
 
             return {
@@ -305,7 +353,10 @@ const ReEncryption = {
                 case 'item':
                     reEncryptedItems.push({
                         id: item.id,
-                        encrypted_data: item.encrypted_data
+                        encrypted_data: item.encrypted_data,
+                        // The version re-encrypted: the server refuses the rotation if
+                        // another device saved the item since (its edit would be lost)
+                        version: original.original.version
                     });
                     break;
                 case 'folder':
@@ -384,73 +435,114 @@ const ReEncryption = {
     },
 
     /**
-     * Recover from sync failure (cloud mode)
-     * IndexedDB has new-encrypted data but server still has old-encrypted data.
-     * Strategy: restore old key, re-sync IndexedDB FROM server to get back to consistent state.
+     * Does the worker's current key decrypt the local data? Checked on a folder
+     * name (every vault has one). Vacuously true when there is nothing to check.
+     * @returns {Promise<boolean>}
      */
-    async _recoverFromSyncFailure(oldPassword) {
+    async _keyDecryptsLocalData() {
+        const folders = await LocalDB.getAll(LocalDB.STORES.FOLDERS);
+        const probe = folders.find(f => f.encrypted_name);
+        if (!probe) return true;
         try {
-            // Step 1: Restore old key from server (server still has old salt)
-            if (oldPassword) {
-                try {
-                    const saltResponse = await ApiClient.getSalt();
-                    if (saltResponse.success && saltResponse.data?.salt) {
-                        await CryptoAPI.deriveKey(oldPassword, saltResponse.data.salt, saltResponse.data.kdf);
-                        console.log('[ReEncryption] Restored old key from server');
+            await CryptoAPI.decrypt(probe.encrypted_name);
+            return true;
+        } catch (e) {
+            return false;
+        }
+    },
 
-                        // Step 2: Revert IndexedDB salt/kdf back to old values
-                        if (typeof LocalDB !== 'undefined') {
-                            await LocalDB.saveOfflineAuth(saltResponse.data.salt, saltResponse.data.kdf);
-                            // Clear the backup so next unlock doesn't enter recovery mode
-                            await LocalDB.clearReencryptionBackup();
-                            console.log('[ReEncryption] Reverted IndexedDB auth to old salt');
-                        }
+    /**
+     * Put the pre-change key back into the worker and prove it works.
+     * @returns {Promise<boolean>} false = could not restore (caller must lock)
+     */
+    async _restoreOldKey(oldPassword, oldAuth) {
+        try {
+            if (!oldPassword || !oldAuth?.salt) return false;
+            await CryptoAPI.deriveKey(oldPassword, oldAuth.salt, oldAuth.kdf);
+            return await this._keyDecryptsLocalData();
+        } catch (e) {
+            console.error('[ReEncryption] Could not restore the old key:', e);
+            return false;
+        }
+    },
 
-                        // Step 3: Force re-sync from server to overwrite stale IndexedDB data
-                        // This replaces the re-encrypted blobs with the server's old-encrypted blobs
-                        if (typeof Vault !== 'undefined') {
-                            try {
-                                await Vault._syncFromServer();
-                                console.log('[ReEncryption] Re-synced IndexedDB from server');
-                            } catch (syncErr) {
-                                console.warn('[ReEncryption] Server re-sync failed, IndexedDB will be stale:', syncErr);
-                                // Not critical - next normal sync will fix it
-                            }
-                        }
+    /**
+     * Work out what a failed changeMaster/changeKdf call actually did, and get
+     * this device consistent with the server again.
+     *
+     * Local IndexedDB already holds the NEW-key data and the worker the NEW key.
+     * The server's current salt tells which key is in force:
+     *  - newSalt: it committed and only the response was lost -> 'committed'
+     *  - anything else: it did not commit. Restore the old key, prove it works on
+     *    server data, and replace the local copy with the server's -> 'reverted'
+     *  - unreachable / old key unprovable: wipe local data and sign out; the
+     *    server copy is intact either way -> 'unknown'
+     *
+     * @returns {Promise<'committed'|'reverted'|'unknown'>}
+     */
+    async _resolveSyncFailure(oldPassword, newSalt) {
+        try {
+            const saltResponse = await ApiClient.getSalt();
+            const serverSalt = saltResponse?.data?.salt;
+            const serverKdf = saltResponse?.data?.kdf;
 
-                        return;
-                    }
-                } catch (restoreError) {
-                    console.error('[ReEncryption] Failed to restore old key:', restoreError);
-                }
+            if (serverSalt && serverSalt === newSalt) {
+                return 'committed';
             }
 
-            // Fallback: Delete local IndexedDB and logout
-            await LocalDB.deleteDatabase();
-            LocalDB.clearMode();
+            if (serverSalt && oldPassword) {
+                await CryptoAPI.deriveKey(oldPassword, serverSalt, serverKdf);
+                // The change did not happen: drop its backup first, or the
+                // "incomplete re-encryption" guard blocks the re-sync below
+                await LocalDB.clearReencryptionBackup();
+                await Vault._syncFromServer({ duringLock: true });
 
-            // Lock crypto
-            if (typeof CryptoAPI !== 'undefined') {
+                // The old key must decrypt the server's data, or it is not the old key
+                // (the recovery-code flow has no old password to derive it from).
+                if (!await this._keyDecryptsLocalData()) {
+                    throw new Error('Restored key does not decrypt the vault');
+                }
+
+                await LocalDB.saveOfflineAuth(serverSalt, serverKdf);
+                return 'reverted';
+            }
+        } catch (e) {
+            console.error('[ReEncryption] Could not restore a consistent state:', e);
+        }
+
+        // Last resort: drop the local copy and sign out. The server holds a complete
+        // vault under exactly one key, whichever it is.
+        try {
+            if (typeof App !== 'undefined') {
+                // Real sign-out: ends the session, deletes this user's cloud cache,
+                // locks the key and shows the start screen
+                App.unlock(); // release the re-encryption lock so logout can proceed
+                await App.logout();
+            } else {
+                await LocalDB.deleteDatabase();
                 await CryptoAPI.lock();
             }
-
-            // Reset app state
-            if (typeof App !== 'undefined') {
-                App.state = {
-                    isAuthenticated: false,
-                    isUnlocked: false,
-                    isLocalMode: false,
-                    user: null
-                };
-            }
-
-            // Clear vault
-            if (typeof Vault !== 'undefined') {
-                Vault.reset();
-            }
-
         } catch (e) {
-            console.error('[ReEncryption] Recovery cleanup failed:', e);
+            console.error('[ReEncryption] Sign-out cleanup failed:', e);
+        }
+        return 'unknown';
+    },
+
+    /**
+     * Run an API call, waiting out the server's per-minute rate limit (429)
+     * instead of failing: a vault with dozens of files exceeds the file limits.
+     */
+    async _waitOutRateLimit(call) {
+        for (let attempt = 0; ; attempt++) {
+            try {
+                return await call();
+            } catch (e) {
+                if (e && e.status === 429 && attempt < 6) {
+                    await new Promise(r => setTimeout(r, 15000));
+                    continue;
+                }
+                throw e;
+            }
         }
     },
 
@@ -471,35 +563,34 @@ const ReEncryption = {
             this._progress('files', 20 + Math.floor((i / total) * 15),
                 `Downloading file ${i + 1}/${total}...`);
 
+            // Every failure here aborts BEFORE the key switch, so nothing has changed
+            // yet. Skipping a file instead left it encrypted under a key that would
+            // no longer exist once the change completed: permanently unreadable.
+            let downloadResponse;
             try {
-                // Download encrypted file
-                const downloadResponse = await ApiClient.downloadFile(item.id);
-                if (!downloadResponse.success) {
-                    console.warn(`[ReEncryption] Failed to download file ${item.id}, skipping`);
-                    continue;
-                }
-
-                // Get encrypted content
-                const encryptedBase64 = downloadResponse.data?.encrypted_content ||
-                                        downloadResponse.data?.content;
-
-                if (!encryptedBase64) {
-                    console.warn(`[ReEncryption] No content for file ${item.id}, skipping`);
-                    continue;
-                }
-
-                // Decrypt with current (OLD) key
-                const decryptedData = await CryptoAPI.decryptFile(encryptedBase64);
-
-                decryptedFiles.push({
-                    id: item.id,
-                    decryptedData: decryptedData
-                });
-
+                downloadResponse = await this._waitOutRateLimit(() => ApiClient.downloadFile(item.id));
             } catch (e) {
-                console.error(`[ReEncryption] Failed to download/decrypt file ${item.id}:`, e);
-                // Continue with other files
+                if (e && e.status === 404) {
+                    continue; // nothing stored for this item, nothing to re-encrypt
+                }
+                throw new Error(`Could not download file ${i + 1} of ${total}. Nothing was changed; please try again.`);
             }
+
+            const encryptedBase64 = downloadResponse?.data?.encrypted_content ||
+                                    downloadResponse?.data?.content;
+            if (!downloadResponse?.success || !encryptedBase64) {
+                throw new Error(`Could not download file ${i + 1} of ${total}. Nothing was changed; please try again.`);
+            }
+
+            let decryptedData;
+            try {
+                // Decrypt with current (OLD) key
+                decryptedData = await CryptoAPI.decryptFile(encryptedBase64);
+            } catch (e) {
+                throw new Error(`File ${i + 1} of ${total} could not be decrypted. Nothing was changed.`);
+            }
+
+            decryptedFiles.push({ id: item.id, decryptedData });
         }
 
         return decryptedFiles;
@@ -517,19 +608,12 @@ const ReEncryption = {
                 throw new Error('Operation cancelled');
             }
 
-            try {
-                // Re-encrypt with NEW key
-                const reEncryptedData = await CryptoAPI.encryptFile(file.decryptedData);
-
-                reEncryptedFiles.push({
-                    id: file.id,
-                    encryptedData: reEncryptedData
-                });
-
-            } catch (e) {
-                console.error(`[ReEncryption] Failed to re-encrypt file ${file.id}:`, e);
-                // Continue with other files
-            }
+            // Re-encrypt with NEW key. A failure aborts before anything is saved or synced.
+            const reEncryptedData = await CryptoAPI.encryptFile(file.decryptedData);
+            reEncryptedFiles.push({
+                id: file.id,
+                encryptedData: reEncryptedData
+            });
         }
 
         return reEncryptedFiles;
@@ -540,6 +624,7 @@ const ReEncryption = {
      */
     async _uploadReEncryptedFiles(reEncryptedFiles) {
         const total = reEncryptedFiles.length;
+        const failed = [];
 
         for (let i = 0; i < reEncryptedFiles.length; i++) {
             if (this._aborted) {
@@ -550,15 +635,25 @@ const ReEncryption = {
             this._progress('uploading', 80 + Math.floor((i / total) * 15),
                 `Uploading file ${i + 1}/${total}...`);
 
-            try {
-                const response = await ApiClient.updateFileContent(file.id, file.encryptedData);
-                if (!response.success) {
-                    console.warn(`[ReEncryption] Failed to upload file ${file.id}`);
+            // The new key is already committed on the server, so a file that fails
+            // to upload is unreadable. Retry, and report what still failed.
+            let uploaded = false;
+            for (let attempt = 1; attempt <= 3 && !uploaded; attempt++) {
+                try {
+                    const response = await this._waitOutRateLimit(() => ApiClient.updateFileContent(file.id, file.encryptedData));
+                    uploaded = !!response.success;
+                } catch (e) {
+                    console.error(`[ReEncryption] Upload of file ${file.id} failed (attempt ${attempt}):`, e);
                 }
-            } catch (e) {
-                console.error(`[ReEncryption] Failed to upload file ${file.id}:`, e);
-                // Continue with other files
+                if (!uploaded && attempt < 3) {
+                    await new Promise(r => setTimeout(r, 1000 * attempt));
+                }
+            }
+            if (!uploaded) {
+                failed.push(file.id);
             }
         }
+
+        return failed;
     }
 };

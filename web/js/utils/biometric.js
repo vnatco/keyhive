@@ -39,6 +39,11 @@ const Biometric = {
         if (mode === 'local') return 'local';
         const userId = localStorage.getItem('keyhive_user_id');
         if (mode === 'cloud' && userId) return `cloud:${userId}`;
+        // Just logged in: the mode is only stored during unlock, but the account is
+        // already known, so Face ID can be offered on this first unlock too
+        if (!mode && typeof App !== 'undefined' && !App.state?.isLocalMode && App.state?.user?.id) {
+            return `cloud:${App.state.user.id}`;
+        }
         return null;
     },
 
@@ -96,7 +101,18 @@ const Biometric = {
      * @returns {boolean}
      */
     isEnabled() {
-        return this._available && this._enabled;
+        return this._available && this._enabled && this._isForCurrentAccount();
+    },
+
+    /**
+     * The stored credential belongs to the account now in use. A credential from
+     * another account (new registration, account switch, deleted vault) must never
+     * be offered or used.
+     * @private
+     */
+    _isForCurrentAccount() {
+        const current = this.getCurrentAccount();
+        return !!current && localStorage.getItem(this._LS_ACCOUNT) === current;
     },
 
     /**
@@ -126,7 +142,7 @@ const Biometric = {
      * @returns {boolean}
      */
     consumeAutoUnlock() {
-        if (this._available && this._enabled && this._autoUnlock) {
+        if (this.isEnabled() && this._autoUnlock) {
             this._autoUnlock = false;
             return true;
         }
@@ -139,6 +155,12 @@ const Biometric = {
      */
     async authenticate() {
         if (!this._available || !this._enabled || !this._plugin) return null;
+
+        // Another account's credential: remove it instead of using it
+        if (!this._isForCurrentAccount()) {
+            await this.disable();
+            return null;
+        }
 
         try {
             // Prompt biometric authentication
@@ -233,7 +255,7 @@ const Biometric = {
      * @param {string} newPassword
      */
     async updatePassword(newPassword) {
-        if (!this._available || !this._enabled || !this._plugin) return;
+        if (!this.isEnabled() || !this._plugin) return;
 
         try {
             await this._plugin.setCredentials({

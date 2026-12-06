@@ -68,19 +68,13 @@ const CustomSelect = {
             });
         });
 
-        // Close dropdowns when clicking outside (only add once per container)
-        if (!root._customSelectClickHandler) {
-            root._customSelectClickHandler = () => {
-                customSelects.forEach(s => s.classList.remove('open'));
-            };
-
-            // For document, add to document; for other containers, add to container
-            if (root === document) {
-                document.addEventListener('click', root._customSelectClickHandler);
-            } else {
-                // Also close on document click for popups
-                document.addEventListener('click', root._customSelectClickHandler);
-            }
+        // Close open dropdowns when clicking outside. One document listener for the
+        // whole page: a listener per container leaked one for every form render.
+        if (!CustomSelect._outsideClickBound) {
+            CustomSelect._outsideClickBound = true;
+            document.addEventListener('click', () => {
+                document.querySelectorAll('.custom-select.open').forEach(s => s.classList.remove('open'));
+            });
         }
     },
 

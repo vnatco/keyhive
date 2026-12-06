@@ -18,7 +18,8 @@ const BreachChecker = {
     /**
      * Check if a password has been breached
      * @param {string} password - The password to check
-     * @returns {Promise<{breached: boolean, count: number, prefix: string, checkedAt: string}>}
+     * @returns {Promise<{breached: boolean, count: number, prefix: string, checkedAt: string, error?: string}>}
+     *          `error` is set when the lookup failed; such a result must never be persisted.
      */
     async check(password) {
         if (!password) {
@@ -57,7 +58,8 @@ const BreachChecker = {
 
         } catch (error) {
             console.error('[BreachChecker] Check failed:', error);
-            // Return safe default on error (don't block the user)
+            // Don't block the user, but flag the failure: callers must NOT persist
+            // this result (count 0 here means "unknown", not "not breached")
             return {
                 breached: false,
                 count: 0,
@@ -84,6 +86,8 @@ const BreachChecker = {
         if (data.password) {
             checks.push(
                 this.check(data.password).then(breach => {
+                    // Failed check: leave the field unchecked so it is retried later
+                    if (breach.error) return;
                     result._breach = {
                         count: breach.count,
                         checked_at: breach.checkedAt
@@ -100,6 +104,7 @@ const BreachChecker = {
                 if (field.type === 'secret' && field.value) {
                     checks.push(
                         this.check(field.value).then(breach => {
+                            if (breach.error) return;
                             result.custom_fields[index] = {
                                 ...field,
                                 _breach: {

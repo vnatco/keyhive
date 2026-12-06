@@ -108,7 +108,9 @@ const CryptoAPI = {
      */
     async deriveKey(masterPassword, salt, kdf = null) {
         await this.init();
-        return this._request('deriveKey', { password: masterPassword, salt, kdf });
+        const result = await this._request('deriveKey', { password: masterPassword, salt, kdf });
+        this.activeSalt = salt;
+        return result;
     },
 
     /**
@@ -179,6 +181,7 @@ const CryptoAPI = {
      * @returns {Promise<void>}
      */
     async lock() {
+        this.activeSalt = null;
         await this.init();
         await this._request('lock');
     },
@@ -367,9 +370,11 @@ const CryptoAPI = {
      * @param {string} encrypted_key - Encrypted master key blob
      * @returns {Promise<{success: boolean, verificationHash: string}>}
      */
-    async recoverWithCode(code, encrypted_key) {
+    async recoverWithCode(code, encrypted_key, salt = null) {
         await this.init();
-        return this._request('recoverWithCode', { code, encrypted_key });
+        const result = await this._request('recoverWithCode', { code, encrypted_key });
+        this.activeSalt = salt;
+        return result;
     },
 
     // ============================================================
@@ -386,12 +391,14 @@ const CryptoAPI = {
      */
     async reEncryptWithNewKey(items, newPassword, newSalt, newKdf = null) {
         await this.init();
-        return this._request('reEncryptWithNewKey', {
+        const result = await this._request('reEncryptWithNewKey', {
             items,
             newPassword,
             newSalt,
             newKdf
         });
+        this.activeSalt = newSalt; // the worker now holds the key for newSalt
+        return result;
     },
 
     /**

@@ -342,7 +342,8 @@ const ViewPage = {
         const { label, value, type } = field;
         if (!value) return '';
 
-        if (type === 'secret') {
+        // 'password' is a legacy type written by older Nextcloud imports
+        if (type === 'secret' || type === 'password') {
             const sid = SecretStore.store(value);
             const masked = '•'.repeat(Math.min(value.length, 12));
             const breachBtn = breach ? this.renderBreachBtn(breach.count) : '';
@@ -642,10 +643,11 @@ const ViewPage = {
      * Render tags section
      */
     renderTags(data) {
-        if (!data.tags || !data.tags.length) return '';
+        const tags = SearchUtils.normalizeTags(data.tags);
+        if (!tags.length) return '';
         return `
             <div class="view-compact-tags">
-                ${data.tags.map(tag => `<span class="view-tag">${Utils.escapeHtml(tag)}</span>`).join('')}
+                ${tags.map(tag => `<span class="view-tag">${Utils.escapeHtml(tag)}</span>`).join('')}
             </div>
         `;
     },
@@ -791,6 +793,10 @@ const ViewPage = {
         });
 
         // Listen for vault updates to refresh view when item is edited
+        // (render() can run again without hide(), so drop any previous listener first)
+        if (this.vaultUpdateHandler) {
+            window.removeEventListener('vaultupdate', this.vaultUpdateHandler);
+        }
         this.vaultUpdateHandler = () => {
             this.refreshItem();
         };
@@ -1445,28 +1451,7 @@ const ViewPage = {
                     </button>
                     <div class="collapsible-content" id="attachAdvancedContent" style="display: none;">
                         <div class="form-row linked-popup-row">
-                            <div class="form-group">
-                                <label class="form-label" for="attachAlgorithm">Algorithm</label>
-                                <select class="form-input form-select" id="attachAlgorithm" name="algorithm">
-                                    <option value="SHA1" ${(existingData?.algorithm || 'SHA1') === 'SHA1' ? 'selected' : ''}>SHA1</option>
-                                    <option value="SHA256" ${existingData?.algorithm === 'SHA256' ? 'selected' : ''}>SHA256</option>
-                                    <option value="SHA512" ${existingData?.algorithm === 'SHA512' ? 'selected' : ''}>SHA512</option>
-                                </select>
-                            </div>
-                            <div class="form-group">
-                                <label class="form-label" for="attachDigits">Digits</label>
-                                <select class="form-input form-select" id="attachDigits" name="digits">
-                                    <option value="6" ${(existingData?.digits || 6) == 6 ? 'selected' : ''}>6</option>
-                                    <option value="8" ${existingData?.digits == 8 ? 'selected' : ''}>8</option>
-                                </select>
-                            </div>
-                            <div class="form-group">
-                                <label class="form-label" for="attachPeriod">Period</label>
-                                <select class="form-input form-select" id="attachPeriod" name="period">
-                                    <option value="30" ${(existingData?.period || 30) == 30 ? 'selected' : ''}>30s</option>
-                                    <option value="60" ${existingData?.period == 60 ? 'selected' : ''}>60s</option>
-                                </select>
-                            </div>
+                            ${AddEditPage.renderTotpSettingSelects('attach', existingData || {})}
                         </div>
                     </div>
                 </div>
@@ -1574,6 +1559,9 @@ const ViewPage = {
         };
         document.addEventListener('keydown', handleEscape);
 
+        // TOTP algorithm/digits/period dropdowns
+        if (type === 'totp') AddEditPage.initTotpSettingSelects(popup);
+
         // Advanced toggle for TOTP
         popup.querySelector('#attachAdvancedToggle')?.addEventListener('click', () => {
             const content = popup.querySelector('#attachAdvancedContent');
@@ -1642,7 +1630,8 @@ const ViewPage = {
 
         // Enter key to save (except for textarea)
         popup.querySelector('form')?.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter' && e.target.tagName !== 'TEXTAREA' && !isSaving) {
+            // Buttons (dropdown triggers/options, toggles) handle Enter themselves
+            if (e.key === 'Enter' && e.target.tagName !== 'TEXTAREA' && e.target.tagName !== 'BUTTON' && !isSaving) {
                 e.preventDefault();
                 saveBtn?.click();
             }
@@ -1709,12 +1698,23 @@ const ViewPage = {
                 updatedData.attached_file = attachmentData;
             }
 
-            // Save the parent password item
-            await Vault.updateItem(this.item.id, updatedData, this.item.folder_id);
-
-            // Upload file content using password item ID
-            if (type === 'file' && this._pendingFileUpload) {
+            // Upload file content (keyed by the password item ID) BEFORE saving the
+            // metadata, so a failed upload can never leave a phantom attachment
+            const uploaded = type === 'file' && !!this._pendingFileUpload;
+            if (uploaded) {
                 await this.uploadFileContent(this.item.id, this._pendingFileUpload);
+            }
+
+            // Save the parent password item
+            try {
+                await Vault.updateItem(this.item.id, updatedData, this.item.folder_id);
+            } catch (saveError) {
+                // Metadata didn't save: remove the content we just uploaded
+                if (uploaded) {
+                    await this.deleteAttachedFileContent(this.item.id)
+                        .catch(e => console.warn('[ViewPage] Rollback of uploaded file failed:', e));
+                }
+                throw saveError;
             }
 
             this._pendingFileUpload = null;
@@ -1762,9 +1762,17 @@ const ViewPage = {
             if (type === 'totp') {
                 delete updatedData.attached_totp;
             } else if (type === 'file') {
+                // Delete the stored content first; if that fails the attachment
+                // stays intact instead of leaving an unreachable file behind.
+                // Local mode has no server-side content to delete.
+                if (LocalDB.getMode() !== 'local') {
+                    if (Vault.isOffline()) {
+                        Toast.error('Removing a file requires a connection');
+                        return;
+                    }
+                    await this.deleteAttachedFileContent(this.item.id);
+                }
                 delete updatedData.attached_file;
-                // Note: File content on server could be cleaned up separately
-                // For now, we just remove the metadata
             }
 
             // Save the updated password item
@@ -1782,6 +1790,19 @@ const ViewPage = {
         } catch (error) {
             console.error('Failed to remove attachment:', error);
             Toast.error('Failed to remove attachment');
+        }
+    },
+
+    /**
+     * Delete the stored file content of a password item's attachment.
+     * Content that is already gone counts as deleted.
+     * @param {string} itemId - Password item ID (file content is keyed by it)
+     */
+    async deleteAttachedFileContent(itemId) {
+        try {
+            await Vault.deleteFile(itemId);
+        } catch (e) {
+            if (!e.message?.toLowerCase().includes('not found')) throw e;
         }
     },
 

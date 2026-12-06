@@ -263,6 +263,12 @@ textarea.form-input {
     min-width: 140px;
 }
 
+/* Several selects side by side in a form row (TOTP algorithm/digits/period)
+   must shrink to fit a phone screen */
+.form-row .custom-select {
+    min-width: 0;
+}
+
 .custom-select-trigger {
     display: flex;
     align-items: center;

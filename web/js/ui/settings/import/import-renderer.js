@@ -409,16 +409,8 @@ const ImportRenderer = {
             return html;
         };
 
-        // Find orphaned items
-        const allFolderIds = new Set(data.folders.map(f => String(f.id)));
-        if (targetRootFolderId) {
-            allFolderIds.add(String(targetRootFolderId));
-        }
-        const orphanedItems = data.items.filter(i => {
-            // Items at root level (folder_id = null) are valid when targetRootFolderId is null
-            if (i.folder_id === null && targetRootFolderId === null) return false;
-            return !allFolderIds.has(String(i.folder_id));
-        });
+        // Find orphaned items (root-level items are valid when targetRootFolderId is null)
+        const orphanedItems = BaseImporter.getOrphanedItems(data, targetRootFolderId);
 
         // Build summary counts
         let html = '';
@@ -803,21 +795,4 @@ const ImportRenderer = {
             default: return '📄';
         }
     },
-
-    /**
-     * Get orphaned items from import data
-     * @param {Object} data - { folders, items }
-     * @param {string} rootFolderId - Target root folder ID (also valid)
-     */
-    getOrphanedItems(data, rootFolderId) {
-        if (!data) return [];
-        const allFolderIds = new Set(data.folders.map(f => String(f.id)));
-        if (rootFolderId) {
-            allFolderIds.add(String(rootFolderId));
-        }
-        return data.items.filter(i => {
-            if (i.folder_id === null && rootFolderId === null) return false;
-            return !allFolderIds.has(String(i.folder_id));
-        });
-    }
 };

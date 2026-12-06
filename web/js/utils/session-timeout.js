@@ -10,50 +10,59 @@ const SessionTimeout = {
     warningTimer: null,
     warningCallback: null,
     lockCallback: null,
+    active: false,   // true only while the vault is unlocked
+    _bound: false,
 
     /**
-     * Initialize session timeout
+     * Start tracking after an unlock. Safe to call on every unlock.
      * @param {Object} options
      */
     init(options = {}) {
         this.timeout = (options.timeout != null ? options.timeout : 15) * 60 * 1000;
         this.warningCallback = options.onWarning || null;
         this.lockCallback = options.onLock || null;
+        this.active = true;
 
-        // Skip if timeout is 0 (never)
-        if (this.timeout === 0) {
-            return;
-        }
-
-        // Track activity
         this.bindEvents();
-
-        // Start timer
-        this.resetTimer();
+        this.extend();
     },
 
     /**
-     * Bind activity events
+     * Bind activity events once. Only real user input counts as activity:
+     * background syncs and health checks must never keep the vault unlocked.
      */
     bindEvents() {
-        const events = ['click', 'keypress', 'mousemove', 'scroll', 'touchstart'];
+        if (this._bound) return;
+        this._bound = true;
 
+        const events = ['click', 'keydown', 'mousemove', 'scroll', 'touchstart'];
         events.forEach(event => {
             document.addEventListener(event, () => this.recordActivity(), { passive: true });
         });
 
-        // Also reset on API calls
-        const originalFetch = window.fetch.bind(window);
-        window.fetch = (...args) => {
-            this.recordActivity();
-            return originalFetch(...args);
+        // Timers are throttled or frozen while the app is hidden or suspended
+        // (mobile, sleeping laptop). On return, lock if the timeout already passed.
+        const checkElapsed = () => {
+            if (this.active && this.timeout > 0 && Date.now() - this.lastActivity >= this.timeout) {
+                this.lock();
+            }
         };
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') checkElapsed();
+        });
+        window.addEventListener('focus', checkElapsed);
     },
 
     /**
      * Record user activity
      */
     recordActivity() {
+        if (!this.active) return;
+        // An overdue lock wins over the activity that would have postponed it
+        if (this.timeout > 0 && Date.now() - this.lastActivity >= this.timeout) {
+            this.lock();
+            return;
+        }
         this.lastActivity = Date.now();
         this.resetTimer();
     },
@@ -62,15 +71,10 @@ const SessionTimeout = {
      * Reset the timeout timer
      */
     resetTimer() {
-        if (this.timer) {
-            clearTimeout(this.timer);
-        }
-        if (this.warningTimer) {
-            clearTimeout(this.warningTimer);
-        }
+        this.clearTimers();
 
-        if (this.timeout === 0) {
-            return; // Never timeout
+        if (!this.active || this.timeout === 0) {
+            return; // Locked, or never timeout
         }
 
         // Warning 1 minute before lock
@@ -88,21 +92,17 @@ const SessionTimeout = {
     },
 
     /**
-     * Lock the vault
+     * Lock the vault. The callback (App.lockVault) defers while a critical
+     * operation (re-encryption, import) holds the UI lock, so it alone locks.
      */
     async lock() {
-        if (this.lockCallback) {
-            this.lockCallback();
-        }
+        this.stop();
 
-        // Clear vault data
-        if (typeof Vault !== 'undefined') {
+        if (this.lockCallback) {
+            await this.lockCallback();
+        } else if (typeof Vault !== 'undefined') {
             await Vault.lock();
         }
-
-        // Clear timers
-        if (this.timer) clearTimeout(this.timer);
-        if (this.warningTimer) clearTimeout(this.warningTimer);
     },
 
     /**
@@ -111,7 +111,7 @@ const SessionTimeout = {
      */
     setTimeout(minutes) {
         this.timeout = minutes * 60 * 1000;
-        this.resetTimer();
+        this.extend();
     },
 
     /**
@@ -131,14 +131,19 @@ const SessionTimeout = {
         this.resetTimer();
     },
 
-    /**
-     * Stop tracking (e.g., on logout)
-     */
-    stop() {
+    clearTimers() {
         if (this.timer) clearTimeout(this.timer);
         if (this.warningTimer) clearTimeout(this.warningTimer);
         this.timer = null;
         this.warningTimer = null;
+    },
+
+    /**
+     * Stop tracking (lock, logout)
+     */
+    stop() {
+        this.active = false;
+        this.clearTimers();
     },
 };
 

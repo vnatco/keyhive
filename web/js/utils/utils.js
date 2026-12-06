@@ -5,15 +5,20 @@
 
 const Utils = {
     /**
-     * Escape HTML special characters to prevent XSS
+     * Escape HTML special characters to prevent XSS.
+     * Safe in text AND quoted attribute values: quotes are escaped too, so a
+     * value like `ab"cd` survives value="..." / data-*="..." intact.
      * @param {string} str - String to escape
      * @returns {string} - Escaped string
      */
     escapeHtml(str) {
-        if (!str) return '';
-        const div = document.createElement('div');
-        div.textContent = str;
-        return div.innerHTML;
+        if (str === null || str === undefined) return '';
+        return String(str)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
     },
 
     /**

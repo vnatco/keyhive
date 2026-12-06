@@ -363,49 +363,12 @@ const SettingsBase = {
         //          deleted folder -> all nested folders/items excluded
 
         // Build folder lookup
-        const folderMap = new Map(allFolders.map(f => [String(f.id), f]));
-
-        // Helper to find vault for a folder by traversing parent chain
-        const findVaultForFolder = (folder) => {
-            if (!folder) return null;
-            if (folder.parent_folder_id === null) return folder;  // It's a vault
-            let current = folder;
-            while (current && current.parent_folder_id !== null) {
-                current = folderMap.get(String(current.parent_folder_id));
-            }
-            return current || null;
-        };
-
-        // Helper to check if a folder should be excluded (recursively checks parents)
-        const excludedFolderIds = new Set();
-        const isFolderExcluded = (folderId, visited = new Set()) => {
-            if (excludedFolderIds.has(folderId)) return true;
-            if (visited.has(folderId)) return false; // Prevent infinite loop
-            visited.add(folderId);
-
-            const folder = folderMap.get(String(folderId));
-            if (!folder) return false;
-
-            // Excluded if: deleted or parent is excluded
-            if (folder.deleted_at) return true;
-
-            // For non-vault folders, check if vault is deleted
-            if (folder.parent_folder_id !== null) {
-                const vault = findVaultForFolder(folder);
-                if (vault && vault.deleted_at) return true;
-            }
-
-            if (folder.parent_folder_id && isFolderExcluded(folder.parent_folder_id, visited)) return true;
-
-            return false;
-        };
-
-        // Mark all excluded folders
-        for (const folder of allFolders) {
-            if (isFolderExcluded(folder.id)) {
-                excludedFolderIds.add(String(folder.id));
-            }
-        }
+        // Excluded: trashed folders, folders inside a trashed folder or vault, and
+        // folders whose chain never reaches a vault (shared, cycle-safe walk)
+        const tree = SearchUtils.folderTree(allFolders);
+        const excludedFolderIds = new Set(
+            allFolders.filter(f => !tree.isLive(f.id)).map(f => String(f.id))
+        );
 
         const folders = allFolders.filter(f => !excludedFolderIds.has(String(f.id)));
 
@@ -614,7 +577,10 @@ const SettingsBase = {
      */
     async performReEncryption(password, kdf, options = {}) {
         const mode = options.mode || 'cloud';
-        const currentPassword = options.currentPassword || password;
+        // Recovery-code flow: the old vault key is unknown (the key was loaded from a
+        // recovery code). It is a key change, not a KDF change, with no old password.
+        const isRecovery = !!options.recovery;
+        const currentPassword = isRecovery ? null : (options.currentPassword || password);
 
         // Close any active popup first
         const popupOverlay = document.querySelector('.popup-overlay.active');
@@ -627,7 +593,7 @@ const SettingsBase = {
         const overlay = this.showReencryptionOverlay();
 
         // Determine if this is a KDF change or password change
-        const isKdfChange = currentPassword === password; // same password = KDF change
+        const isKdfChange = !isRecovery && currentPassword === password; // same password = KDF change
 
         // Get current KDF from app state or LocalDB
         let oldKdf = kdf; // default fallback
@@ -662,6 +628,9 @@ const SettingsBase = {
 
             if (!result.success) {
                 throw new Error(result.error);
+            }
+            if (result.warning) {
+                Toast.error(result.warning, 12000);
             }
 
             // Update biometric stored password if master password changed
@@ -1411,28 +1380,25 @@ const SettingsBase = {
                             return false;
                         }
                         try {
-                            const oldName = currentName;
-                            const expectedVaultName = `${oldName}'s Vault`;
+                            // Save the profile FIRST: the server may reject the name, and the
+                            // vault must not be renamed to match a name that was never saved
+                            if (typeof options.onSave === 'function') {
+                                await options.onSave(newName, pendingAvatar);
+                            }
 
-                            // Check if default vault name matches the old name pattern
+                            // Keep "<name>'s Vault" in step with the new name
+                            const expectedVaultName = `${currentName}'s Vault`;
                             if (typeof Vault !== 'undefined') {
                                 const defaultVault = await Vault.getDefaultVault();
                                 if (defaultVault && defaultVault.name === expectedVaultName) {
-                                    // Update default vault name to match new name
-                                    const newVaultName = `${newName}'s Vault`;
-                                    await Vault.updateVault(defaultVault.id, newVaultName);
+                                    await Vault.updateVault(defaultVault.id, `${newName}'s Vault`);
                                 }
-                            }
-
-                            // Call the provided save callback with name and avatar
-                            if (typeof options.onSave === 'function') {
-                                await options.onSave(newName, pendingAvatar);
                             }
 
                             Toast.success('Profile updated');
                             return true;
                         } catch (error) {
-                            Toast.error('Failed to update profile');
+                            Toast.error(error.message || 'Failed to update profile');
                             return false;
                         }
                     }
@@ -1610,6 +1576,125 @@ const SettingsBase = {
     // ===========================================
     // Biometric Unlock (shared between cloud/local)
     // ===========================================
+
+    /**
+     * Show change shortcut popup (Desktop app only)
+     */
+    showChangeShortcutPopup() {
+        if (!Platform.isDesktop()) return;
+
+        const currentShortcut = Platform.getSettings()?.shortcut || 'Ctrl+Alt+Z';
+        let capturedShortcut = currentShortcut;
+        let isCapturing = false;
+        let keyHandler = null;
+
+        const popup = Popup.open({
+            title: 'Change Toggle Shortcut',
+            body: `
+                <p class="popup-description">
+                    Press the key combination you want to use to show/hide KeyHive.
+                </p>
+                <div class="shortcut-capture-box" id="shortcutCaptureBox">
+                    <span class="shortcut-display" id="shortcutDisplay">${Utils.escapeHtml(currentShortcut)}</span>
+                    <span class="shortcut-hint">Click here and press keys</span>
+                </div>
+                <p class="settings-section-note" style="margin-top: var(--space-3);">
+                    Use combinations with Ctrl, Alt, or Shift. Example: Ctrl+Alt+P
+                </p>
+            `,
+            buttons: [
+                { text: 'Cancel', type: 'secondary', isCancel: true, id: 'cancelBtn' },
+                {
+                    text: 'Save',
+                    type: 'primary',
+                    id: 'saveBtn',
+                    onClick: async () => {
+                        if (capturedShortcut === currentShortcut) {
+                            return true; // No changes, just close
+                        }
+
+                        const result = await Platform.setShortcut(capturedShortcut);
+
+                        if (result.success) {
+                            // Update the hint in settings
+                            const shortcutHint = document.getElementById('currentShortcut');
+                            if (shortcutHint) {
+                                shortcutHint.textContent = capturedShortcut;
+                            }
+                            Toast.success('Shortcut updated');
+                            return true;
+                        } else {
+                            Toast.error(result.error || 'Failed to set shortcut');
+                            return false;
+                        }
+                    }
+                }
+            ],
+            onOpen: (api) => {
+                const captureBox = api.querySelector('#shortcutCaptureBox');
+                const display = api.querySelector('#shortcutDisplay');
+
+                // Handle key capture
+                keyHandler = (e) => {
+                    if (!isCapturing) return;
+
+                    e.preventDefault();
+                    e.stopPropagation();
+
+                    // Build shortcut string
+                    const parts = [];
+                    if (e.ctrlKey) parts.push('Ctrl');
+                    if (e.altKey) parts.push('Alt');
+                    if (e.shiftKey) parts.push('Shift');
+                    if (e.metaKey) parts.push('Cmd'); // macOS (Electron accelerator alias)
+
+                    // Get the key (ignore modifier-only presses)
+                    const key = e.key;
+                    if (!['Control', 'Alt', 'Shift', 'Meta'].includes(key)) {
+                        // Normalize key name
+                        let keyName = key.length === 1 ? key.toUpperCase() : key;
+
+                        // Handle special keys
+                        const keyMap = {
+                            'ArrowUp': 'Up',
+                            'ArrowDown': 'Down',
+                            'ArrowLeft': 'Left',
+                            'ArrowRight': 'Right',
+                            ' ': 'Space',
+                            'Escape': 'Esc'
+                        };
+                        keyName = keyMap[key] || keyName;
+
+                        parts.push(keyName);
+
+                        // Must have at least one modifier
+                        if (parts.length >= 2) {
+                            capturedShortcut = parts.join('+');
+                            display.textContent = capturedShortcut;
+                            captureBox.classList.remove('capturing');
+                            captureBox.classList.add('captured');
+                            isCapturing = false;
+                        }
+                    }
+                };
+
+                // Start capture on click
+                captureBox.addEventListener('click', () => {
+                    isCapturing = true;
+                    captureBox.classList.add('capturing');
+                    captureBox.classList.remove('captured');
+                    display.textContent = 'Press keys...';
+                });
+
+                document.addEventListener('keydown', keyHandler);
+            },
+            onClose: () => {
+                if (keyHandler) {
+                    document.removeEventListener('keydown', keyHandler);
+                }
+            }
+        });
+    },
 
     /**
      * Get the biometric toggle HTML for the settings security section

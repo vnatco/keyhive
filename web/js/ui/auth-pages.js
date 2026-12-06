@@ -1187,12 +1187,11 @@ const AuthPages = {
         // Navigation links
         document.getElementById('goToRegister')?.addEventListener('click', (e) => {
             e.preventDefault();
-            if (Platform.isMobile()) {
-                // Mobile apps - open browser for registration (avoid in-app purchase rules)
-                window.open(Config.APP_URL + '?register', '_blank');
-            } else {
-                this.showRegister();
-            }
+            // Registration stays in-app on every platform. It never shows a
+            // payment page on mobile: the subscription step is auto-skipped
+            // during the trial (SKIP_TRIAL_PAYMENT) and otherwise renders
+            // SubscriptionPage.getMobileHTML(), which carries no purchase path.
+            this.showRegister();
         });
 
         document.getElementById('goToLogin')?.addEventListener('click', (e) => {
@@ -1520,24 +1519,7 @@ const AuthPages = {
                     Toast.success('Registration complete!');
 
                     // Key is derived (user just set up master password) - go directly to vault
-                    App.state.isUnlocked = true;
-
-                    // Initialize LocalDB before creating vault
-                    if (typeof LocalDB !== 'undefined' && App.state.user?.id) {
-                        LocalDB.setDatabase('cloud', App.state.user.id);
-                        LocalDB.saveMode('cloud', App.state.user.id);
-                        await LocalDB.init();
-                    }
-
-                    // Create default vault named after user
-                    const userName = App.state.user?.name || 'Personal';
-                    await Vault.createVault(userName + "'s Vault");
-
-                    // Initialize session timeout
-                    App.initSessionTimeout();
-
-                    // Go to vault
-                    App.showView('vault');
+                    await App.enterNewCloudVault();
 
                     // Check if user needs 2FA setup prompt (after small delay for UI to render)
                     setTimeout(() => App.check2FASetupPrompt(), 500);
@@ -1936,7 +1918,7 @@ const AuthPages = {
                             const { encrypted_master_key, salt, kdf } = response.data;
 
                             // Decrypt master key using recovery code
-                            const result = await CryptoAPI.recoverWithCode(recoveryCode, encrypted_master_key);
+                            const result = await CryptoAPI.recoverWithCode(recoveryCode, encrypted_master_key, salt);
 
                             if (!result.success) {
                                 throw new Error('Failed to decrypt vault');
@@ -1955,6 +1937,10 @@ const AuthPages = {
 
                             // Mark as unlocked
                             App.state.isUnlocked = true;
+
+                            // Same post-unlock duties as a normal unlock: auto-lock and sync
+                            App.initSessionTimeout();
+                            App.startPeriodicSync();
 
                             // Load and apply user settings
                             App.loadUserSettings();
@@ -2097,7 +2083,7 @@ const AuthPages = {
                             // Use existing re-encryption flow from SettingsBase
                             const result = await SettingsBase.performReEncryption(newPassword, kdf, {
                                 mode: 'cloud',
-                                currentPassword: newPassword,
+                                recovery: true,
                                 onSuccess: (reencryptOverlay, newSalt, kdfParams) => {
                                     // Force close the popup
                                     popupApi.forceClose();
@@ -2116,7 +2102,12 @@ const AuthPages = {
                             });
 
                             if (!result) {
-                                throw new Error('Re-encryption failed');
+                                // performReEncryption closed this popup and already showed the
+                                // error. Setting a new key is mandatory: bring the popup back
+                                // (unless the failure signed the user out).
+                                if (App.state.isUnlocked) {
+                                    setTimeout(() => self.showForceChangePasswordPopup(kdf), 400);
+                                }
                             }
 
                             return false; // Don't close via normal flow, onSuccess handles it
@@ -2199,10 +2190,10 @@ const AuthPages = {
                             <line x1="12" y1="9" x2="12" y2="13"></line>
                             <line x1="12" y1="17" x2="12.01" y2="17"></line>
                         </svg>
-                        <span>We strongly recommend generating new recovery codes. The code you just used is no longer valid.</span>
+                        <span>Your old recovery codes stopped working when you set the new vault key. Generate new ones now.</span>
                     </div>
                     <p class="text-muted text-sm">
-                        Your remaining recovery codes may still work, but for best security, you should generate new codes with your new vault key.
+                        Without recovery codes, a forgotten vault key means your vault cannot be opened.
                     </p>
                 `,
                 buttons: [

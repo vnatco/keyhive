@@ -68,16 +68,8 @@ const TrashManager = {
         const allVaults = allFolders.filter(f => f.parent_folder_id === null);
         const vaultMap = new Map(allVaults.map(v => [String(v.id), v]));
 
-        // Helper: find which vault a folder belongs to by traversing up parent chain
-        const findVaultForFolder = (folder) => {
-            if (!folder) return null;
-            if (folder.parent_folder_id === null) return folder;  // It's a vault
-            let current = folder;
-            while (current && current.parent_folder_id !== null) {
-                current = folderMap.get(String(current.parent_folder_id));
-            }
-            return current || null;
-        };
+        // Vault a folder belongs to (null when its parent chain is broken)
+        const findVaultForFolder = SearchUtils.folderTree(allFolders).vaultOf;
 
         // === EXPLICITLY DELETED ===
 
@@ -194,22 +186,14 @@ const TrashManager = {
         if (vaultId) {
             // Count all non-vault folders and items in the vault
             // First, find all folders that belong to this vault by traversing
-            const folderMap = new Map(allFolders.map(f => [String(f.id), f]));
+            const tree = SearchUtils.folderTree(allFolders);
             const belongsToVault = (folder) => {
-                if (!folder) return false;
-                if (folder.parent_folder_id === null) return String(folder.id) === String(vaultId);
-                let current = folder;
-                while (current && current.parent_folder_id !== null) {
-                    current = folderMap.get(String(current.parent_folder_id));
-                }
-                return current && String(current.id) === String(vaultId);
+                const vault = tree.vaultOf(folder);
+                return !!vault && String(vault.id) === String(vaultId);
             };
 
             folders = allFolders.filter(f => f.parent_folder_id !== null && belongsToVault(f)).length;
-            items = allItems.filter(i => {
-                const folder = folderMap.get(String(i.folder_id));
-                return belongsToVault(folder);
-            }).length;
+            items = allItems.filter(i => belongsToVault(tree.get(i.folder_id))).length;
         } else if (folderId) {
             // Count subfolders and items recursively
             const countRecursive = (parentId) => {
@@ -231,12 +215,7 @@ const TrashManager = {
      */
     async getFolderPath(folder, allFolders, allVaults) {
         // Find vault by traversing up parent chain
-        const folderMap = new Map(allFolders.map(f => [String(f.id), f]));
-        let current = folder;
-        while (current && current.parent_folder_id !== null) {
-            current = folderMap.get(String(current.parent_folder_id));
-        }
-        const vault = current;
+        const vault = SearchUtils.folderTree(allFolders).vaultOf(folder);
         if (!vault) return 'Unknown Vault';
 
         let vaultName = vault.name;
@@ -256,16 +235,11 @@ const TrashManager = {
      */
     async getItemPath(item, allFolders, allVaults) {
         // Use string comparison to handle potential type mismatches
-        const folderMap = new Map(allFolders.map(f => [String(f.id), f]));
-        const folder = folderMap.get(String(item.folder_id));
+        const tree = SearchUtils.folderTree(allFolders);
+        const folder = tree.get(item.folder_id);
         if (!folder) return 'Unknown Location';
 
-        // Find vault by traversing up parent chain
-        let current = folder;
-        while (current && current.parent_folder_id !== null) {
-            current = folderMap.get(String(current.parent_folder_id));
-        }
-        const vault = current;
+        const vault = tree.vaultOf(folder);
         if (!vault) return 'Unknown Vault';
 
         let vaultName = vault.name;
@@ -1137,12 +1111,7 @@ const TrashManager = {
 
         // Find vault by traversing up parent chain
         const allFolders = await LocalDB.getAll(LocalDB.STORES.FOLDERS);
-        const folderMap = new Map(allFolders.map(f => [String(f.id), f]));
-        let current = folder;
-        while (current && current.parent_folder_id !== null) {
-            current = folderMap.get(String(current.parent_folder_id));
-        }
-        const vault = current;
+        const vault = SearchUtils.folderTree(allFolders).vaultOf(folder);
 
         if (!vault) {
             throw new Error('Cannot restore - vault no longer exists');
@@ -1201,12 +1170,7 @@ const TrashManager = {
 
         // Find vault by traversing up parent chain
         const allFolders = await LocalDB.getAll(LocalDB.STORES.FOLDERS);
-        const folderMap = new Map(allFolders.map(f => [String(f.id), f]));
-        let current = folder;
-        while (current && current.parent_folder_id !== null) {
-            current = folderMap.get(String(current.parent_folder_id));
-        }
-        const vault = current;
+        const vault = SearchUtils.folderTree(allFolders).vaultOf(folder);
 
         if (!vault) {
             throw new Error('Cannot restore - vault no longer exists');
@@ -1263,12 +1227,7 @@ const TrashManager = {
 
         // Find vault by traversing up parent chain
         const allFolders = await LocalDB.getAll(LocalDB.STORES.FOLDERS);
-        const folderMap = new Map(allFolders.map(f => [String(f.id), f]));
-        let current = targetFolder;
-        while (current && current.parent_folder_id !== null) {
-            current = folderMap.get(String(current.parent_folder_id));
-        }
-        const targetVault = current;
+        const targetVault = SearchUtils.folderTree(allFolders).vaultOf(targetFolder);
 
         if (!targetVault) {
             throw new Error('Target vault not found');
@@ -1334,13 +1293,7 @@ const TrashManager = {
 
         // Find target vault by traversing up parent chain
         const allFolders = await LocalDB.getAll(LocalDB.STORES.FOLDERS);
-        const folderMap = new Map(allFolders.map(f => [String(f.id), f]));
-
-        let current = targetFolder;
-        while (current && current.parent_folder_id !== null) {
-            current = folderMap.get(String(current.parent_folder_id));
-        }
-        const targetVault = current;
+        const targetVault = SearchUtils.folderTree(allFolders).vaultOf(targetFolder);
 
         if (!targetVault) {
             throw new Error('Target vault not found');
@@ -1355,7 +1308,7 @@ const TrashManager = {
         }
 
         // Can't move folder into its own descendants
-        const descendants = await this.getFolderDescendants(folderId);
+        const descendants = await Vault.getFolderDescendants(folderId);
         if (descendants.some(d => String(d.id) === String(targetFolderId))) {
             throw new Error('Cannot move folder into its own subfolder');
         }
@@ -1389,25 +1342,6 @@ const TrashManager = {
 
         console.log('[Trash] Moved folder:', folderId, 'to parent:', targetFolderId);
         return true;
-    },
-
-    /**
-     * Get all descendant folders of a folder
-     */
-    async getFolderDescendants(folderId) {
-        const allFolders = await LocalDB.getAll(LocalDB.STORES.FOLDERS);
-        const descendants = [];
-
-        const collectDescendants = (parentId) => {
-            const children = allFolders.filter(f => f.parent_folder_id === parentId);
-            for (const child of children) {
-                descendants.push(child);
-                collectDescendants(child.id);
-            }
-        };
-
-        collectDescendants(folderId);
-        return descendants;
     },
 
     // === DELETE OPERATIONS ===
@@ -1496,17 +1430,8 @@ const TrashManager = {
                 deletedCount++;
             }
 
-            // Build helper to find vault for a folder
-            const folderMap = new Map(allFolders.map(f => [String(f.id), f]));
-            const findVaultForFolder = (folder) => {
-                if (!folder) return null;
-                if (folder.parent_folder_id === null) return folder;  // It's a vault
-                let current = folder;
-                while (current && current.parent_folder_id !== null) {
-                    current = folderMap.get(String(current.parent_folder_id));
-                }
-                return current || null;
-            };
+            // Vault a folder belongs to (null when its parent chain is broken)
+            const findVaultForFolder = SearchUtils.folderTree(allFolders).vaultOf;
 
             // Delete old folders (not in deleted vaults)
             const deletedVaultIds = new Set(oldVaults.map(v => String(v.id)));
@@ -1675,16 +1600,8 @@ const TrashManager = {
             // Build lookup map (use String keys for consistent lookups)
             const folderMap = new Map(allFolders.map(f => [String(f.id), f]));
 
-            // Helper: find which vault a folder belongs to by traversing up parent chain
-            const findVaultForFolder = (folder) => {
-                if (!folder) return null;
-                if (folder.parent_folder_id === null) return folder;  // It's a vault
-                let current = folder;
-                while (current && current.parent_folder_id !== null) {
-                    current = folderMap.get(String(current.parent_folder_id));
-                }
-                return current || null;
-            };
+            // Vault a folder belongs to (null when its parent chain is broken)
+            const findVaultForFolder = SearchUtils.folderTree(allFolders).vaultOf;
 
             // Count deleted vaults (root folders)
             const deletedVaultCount = allFolders.filter(f => f.parent_folder_id === null && f.deleted_at).length;

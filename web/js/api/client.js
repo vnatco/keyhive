@@ -163,6 +163,16 @@ const ApiClient = {
             headers['X-Client-Type'] = 'app';
         }
 
+        // Which master key the ciphertext in this request is under (the salt it was
+        // derived from). The server refuses vault writes under a key that has since
+        // been changed on another device. Cloud only: a Local Mode vault's salt never
+        // leaves the device, where it would tie that vault's anonymous breach and
+        // icon lookups together.
+        if (typeof CryptoAPI !== 'undefined' && CryptoAPI.activeSalt
+            && typeof LocalDB !== 'undefined' && LocalDB.getStoredMode().mode === 'cloud') {
+            headers['X-Vault-Salt'] = CryptoAPI.activeSalt;
+        }
+
         // Merge extra headers from options
         if (options.headers) {
             Object.assign(headers, options.headers);
@@ -191,10 +201,22 @@ const ApiClient = {
             const mayHaveSession = this.isAuthenticated ||
                 (typeof Platform !== 'undefined' && Platform.isInstalledClient());
 
-            const shouldRefresh = !options.isRefresh && mayHaveSession && (
-                response.status === 401 ||
-                (response.status === 403 && !options._csrfRetried)
-            );
+            // Only a session or CSRF failure warrants refresh-and-retry. The server
+            // also answers 401 for a wrong password, code or recovery code; treating
+            // those as an expired session logged the user out (and on installed
+            // clients could delete the local vault).
+            let sessionFailure = false;
+            if (response.status === 401 || response.status === 403) {
+                try {
+                    const errorBody = await response.clone().json();
+                    sessionFailure = errorBody.error === 'session_invalid'
+                        || (errorBody.error === 'csrf_invalid' && !options._csrfRetried);
+                } catch (e) {
+                    sessionFailure = false; // not our JSON (proxy/edge error): surface it
+                }
+            }
+
+            const shouldRefresh = !options.isRefresh && mayHaveSession && sessionFailure;
 
             if (shouldRefresh) {
                 const refreshed = await this.refreshAccessToken();
@@ -208,8 +230,17 @@ const ApiClient = {
                     }
                     response = await fetch(url, { ...config, headers });
 
-                    // If retry also fails, session is broken — force logout
+                    // If the retry still fails on the session itself, it is broken — force logout
+                    let retrySessionFailure = false;
                     if (response.status === 401 || response.status === 403) {
+                        try {
+                            const retryBody = await response.clone().json();
+                            retrySessionFailure = ['session_invalid', 'csrf_invalid'].includes(retryBody.error);
+                        } catch (e) {
+                            retrySessionFailure = false;
+                        }
+                    }
+                    if (retrySessionFailure) {
                         if (!options.noLogout && typeof App !== 'undefined' && App.logout) {
                             console.warn('[ApiClient] Retry after refresh still failed, logging out');
                             App.logout();
@@ -239,6 +270,13 @@ const ApiClient = {
                     App.showView('subscription');
                 }
                 throw new ApiError(json.message || 'Subscription required', 402, json);
+            }
+
+            // The master key was changed on another device: this device's key is stale.
+            // Lock so the user unlocks with the new key (no more writes under the old one).
+            if (response.status === 409 && json.error === 'vault_key_changed'
+                && typeof App !== 'undefined' && App.handleVaultKeyChanged) {
+                App.handleVaultKeyChanged();
             }
 
             if (!response.ok) {
@@ -288,17 +326,23 @@ const ApiClient = {
     },
 
     /**
+     * @private - native apps send the refresh token in the body (they can't use
+     * cookies cross-origin); browsers rely on the HttpOnly cookie.
+     * @returns {Object|null}
+     */
+    _refreshTokenBody() {
+        return this.isNativeApp() && this.refreshToken
+            ? { refresh_token: this.refreshToken }
+            : null;
+    },
+
+    /**
      * @private - use refreshAccessToken()
      * @returns {Promise<boolean>}
      */
     async _doRefresh() {
         try {
-            // Native apps: send refresh_token in body (can't use cookies cross-origin)
-            const body = this.isNativeApp() && this.refreshToken
-                ? { refresh_token: this.refreshToken }
-                : null;
-
-            const response = await this.request('POST', '/auth/refresh', body, {
+            const response = await this.request('POST', '/auth/refresh', this._refreshTokenBody(), {
                 isRefresh: true,
             });
 
@@ -516,7 +560,8 @@ const ApiClient = {
 
     async logout() {
         try {
-            await this.post('/auth/logout');
+            // The refresh token lets the server end the session even when the access token has expired
+            await this.post('/auth/logout', this._refreshTokenBody());
         } finally {
             this.clearAuth();
         }
@@ -605,9 +650,11 @@ const ApiClient = {
         return this.post('/vault/items', data);
     },
 
-    updateItem(id, encryptedData, folderId, sortOrder, itemType, deletedAt, updatedAt) {
+    updateItem(id, encryptedData, folderId, sortOrder, itemType, deletedAt, updatedAt, baseVersion = null) {
         const data = {};
         if (encryptedData != null) data.encrypted_data = encryptedData;
+        // The version this edit was made on: the server refuses (409) to overwrite a newer one
+        if (encryptedData != null && baseVersion != null) data.base_version = baseVersion;
         if (folderId != null) data.folder_id = folderId;
         if (sortOrder != null) data.sort_order = sortOrder;
         if (itemType != null) data.item_type = itemType;
@@ -845,18 +892,6 @@ const ApiClient = {
 
     createPortal() {
         return this.post('/subscription/portal');
-    },
-
-    // ==================
-    // Cleanup endpoints
-    // ==================
-
-    scanCleanup() {
-        return this.get('/cleanup/scan');
-    },
-
-    runCleanup() {
-        return this.post('/cleanup/run');
     },
 };
 

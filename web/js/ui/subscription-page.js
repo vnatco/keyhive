@@ -25,7 +25,9 @@ const SubscriptionPage = {
     },
 
     /**
-     * iOS/Android view - no payment links (Apple/Google compliance)
+     * iOS/Android view. App Store 3.1.1 / Play payments policy: no link, button
+     * or text that points to a purchase outside the store - that includes naming
+     * the web app as the place to fix an inactive account. State the fact only.
      */
     getMobileHTML() {
         return `
@@ -39,7 +41,7 @@ const SubscriptionPage = {
                             </svg>
                         </div>
                         <h1 class="auth-title">Account Access Inactive</h1>
-                        <p class="auth-subtitle">Visit <a href="${Config.APP_URL}" target="_blank" style="color: var(--accent); font-weight: 600; text-decoration: none;">${Config.WEB_APP_DOMAIN}</a> to manage your account.</p>
+                        <p class="auth-subtitle">Cloud access for this account is currently inactive. You can keep using KeyHive in Local Mode on this device.</p>
                     </div>
 
                     <div class="auth-footer">

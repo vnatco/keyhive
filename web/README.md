@@ -29,7 +29,7 @@ All encryption and decryption happens client-side using Web Workers. The master 
 - **AES-256-GCM** encryption -authenticated encryption for all vault data
 - **Web Worker isolation** -master password and keys live in a separate thread
 - **Zero-knowledge** -server never receives the master password or any hash of it
-- **If the database is compromised** -attacker gets only encrypted blobs and salts, cannot offline brute-force master passwords
+- **If the database is compromised** - attacker gets only encrypted blobs and salts. Every master-password guess costs a full Argon2id derivation (64 MB, 3 iterations), so a strong master password stays out of reach; a weak one does not
 
 ## Hosting
 

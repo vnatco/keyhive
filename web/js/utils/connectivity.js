@@ -147,12 +147,14 @@ const Connectivity = {
     /**
      * Start periodic server checks
      * @param {number} intervalMs - Check interval in milliseconds (default: 30s)
+     * @param {Function} [shouldCheck] - Asked before every check; a check is skipped
+     *   while it returns false (the interval keeps running, so it resumes on its own)
      */
-    startPeriodicCheck(intervalMs = 30000) {
+    startPeriodicCheck(intervalMs = 30000, shouldCheck = () => true) {
         this.stopPeriodicCheck();
 
         this._checkInterval = setInterval(() => {
-            if (navigator.onLine) {
+            if (navigator.onLine && shouldCheck()) {
                 this.checkServerConnection();
             }
         }, intervalMs);

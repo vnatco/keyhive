@@ -11,12 +11,8 @@ const TOTPGenerator = {
      * @returns {Promise<string>} - TOTP code
      */
     async generate(secret, options = {}) {
-        const {
-            digits = 6,
-            period = 30,
-            algorithm = 'SHA1',
-            timestamp = Date.now(),
-        } = options;
+        const { digits, period, algorithm } = this.normalizeParams(options);
+        const { timestamp = Date.now() } = options;
 
         // Decode base32 secret
         const secretBytes = this.base32Decode(secret);
@@ -26,6 +22,24 @@ const TOTPGenerator = {
 
         // Generate HOTP
         return this.generateHOTP(secretBytes, counter, digits, algorithm);
+    },
+
+    /**
+     * Bring TOTP parameters from any source (otpauth URI, import, stored item)
+     * into the supported set. Unknown values fall back to the RFC 6238 defaults
+     * instead of producing wrong codes or dividing by zero.
+     * @param {Object} params - { algorithm, digits, period }
+     * @returns {{algorithm: string, digits: number, period: number}}
+     */
+    normalizeParams({ algorithm, digits, period } = {}) {
+        const alg = String(algorithm || 'SHA1').toUpperCase().replace(/[^A-Z0-9]/g, '');
+        const d = parseInt(digits, 10);
+        const p = parseInt(period, 10);
+        return {
+            algorithm: ['SHA1', 'SHA256', 'SHA512'].includes(alg) ? alg : 'SHA1',
+            digits: d >= 6 && d <= 10 ? d : 6,
+            period: p >= 1 && p <= 3600 ? p : 30,
+        };
     },
 
     /**
@@ -83,6 +97,7 @@ const TOTPGenerator = {
      * @returns {number} - Seconds remaining
      */
     getTimeRemaining(period = 30) {
+        period = this.normalizeParams({ period }).period;
         return period - (Math.floor(Date.now() / 1000) % period);
     },
 
@@ -121,14 +136,20 @@ const TOTPGenerator = {
 
         const params = new URLSearchParams(url.search);
 
+        if (type !== 'totp') {
+            throw new Error('Only time-based (TOTP) codes are supported');
+        }
+
         return {
             type,
             issuer: params.get('issuer') || issuer,
             label: account,
             secret: params.get('secret'),
-            algorithm: params.get('algorithm') || 'SHA1',
-            digits: parseInt(params.get('digits') || '6', 10),
-            period: parseInt(params.get('period') || '30', 10),
+            ...this.normalizeParams({
+                algorithm: params.get('algorithm'),
+                digits: params.get('digits'),
+                period: params.get('period'),
+            }),
         };
     },
 

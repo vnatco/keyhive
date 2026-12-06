@@ -15,15 +15,22 @@ const ClientNotice = {
      * Handle a notice from the server health check
      * @param {Object} notice
      */
-    handle(notice) {
+    _openNoticeId: null,
+
+    async handle(notice) {
         if (!notice || !notice.id) return;
 
         // Skip already-dismissed notices
         if (notice.dismissable && this._isDismissed(notice.id)) return;
 
-        // Non-dismissable required update: wipe session & cloud data before showing popup
+        // Every health check repeats the notice: show it once while it is open
+        if (this._openNoticeId === notice.id) return;
+        this._openNoticeId = notice.id;
+
+        // Non-dismissable required update: wipe session & cloud data, and finish
+        // doing so, before the blocking popup appears
         if (notice.update_required && !notice.dismissable) {
-            this._wipeSensitiveData();
+            await this._wipeSensitiveData();
         }
 
         this._showPopup(notice);
@@ -62,6 +69,12 @@ const ClientNotice = {
         // Clear in-memory vault state
         if (typeof Vault !== 'undefined') {
             Vault.reset();
+        }
+        if (typeof App !== 'undefined') {
+            App.state.isUnlocked = false;
+        }
+        if (typeof SessionTimeout !== 'undefined') {
+            SessionTimeout.stop();
         }
 
         // Lock crypto (clear derived keys from memory)
@@ -135,6 +148,7 @@ const ClientNotice = {
             compact: false,
             buttons,
             onClose: () => {
+                this._openNoticeId = null;
                 if (notice.dismissable && notice.id) {
                     this._dismiss(notice.id);
                 }

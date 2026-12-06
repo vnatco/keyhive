@@ -175,12 +175,7 @@ const App = {
         localStorage.setItem('keyhive_session_timeout', String(minutes));
 
         if (typeof SessionTimeout !== 'undefined') {
-            if (minutes === 0) {
-                SessionTimeout.stop();
-            } else {
-                SessionTimeout.setTimeout(minutes);
-                SessionTimeout.reset();
-            }
+            SessionTimeout.setTimeout(minutes);
         }
 
         if (showToast && typeof Toast !== 'undefined') {
@@ -221,6 +216,12 @@ const App = {
         if (typeof Connectivity !== 'undefined') {
             Connectivity.init();
             Connectivity.addListener((status) => this.handleConnectivityChange(status));
+            // Without periodic checks a cloud app that started offline (or lost the
+            // API once) never noticed the server was back, and never saw new notices.
+            // Cloud only: Local Mode needs no server, so it is not polled; it still
+            // checks once at startup and whenever the device comes back online.
+            Connectivity.startPeriodicCheck(30000, () =>
+                typeof LocalDB !== 'undefined' && LocalDB.getStoredMode().mode === 'cloud');
         }
 
         // Listen for client notices from health checks
@@ -1148,6 +1149,9 @@ const App = {
             delete AuthPages.resetState;
 
             Toast.success('Password reset successfully. Please log in with your new password.');
+            if (response.data?.totp_disabled) {
+                Toast.info('Your authenticator app was turned off by the reset. Turn it back on in Settings after logging in.', 8000);
+            }
             this.showView('login');
         }
     },
@@ -1376,17 +1380,30 @@ const App = {
                 return;
             }
 
-            this.state.isUnlocked = true;
-
-            // Create default vault named after user
-            const userName = this.state.user?.name || 'Personal';
-            await Vault.createVault(userName + "'s Vault");
-
-            // Initialize session timeout
-            this.initSessionTimeout();
-
-            this.showView('vault');
+            await this.enterNewCloudVault();
         }
+    },
+
+    /**
+     * First entry into a just-created cloud vault (key already derived): open the
+     * user's local database, create the default vault, start auto-lock and sync.
+     */
+    async enterNewCloudVault() {
+        this.state.isUnlocked = true;
+
+        if (typeof LocalDB !== 'undefined' && this.state.user?.id) {
+            LocalDB.setDatabase('cloud', this.state.user.id);
+            LocalDB.saveMode('cloud', this.state.user.id);
+            await LocalDB.init();
+        }
+
+        // Create default vault named after user
+        const userName = this.state.user?.name || 'Personal';
+        await Vault.createVault(userName + "'s Vault");
+
+        this.initSessionTimeout();
+        this.startPeriodicSync();
+        this.showView('vault');
     },
 
     /**
@@ -1665,7 +1682,19 @@ const App = {
                 // IndexedDB has re-encrypted data, need to sync to server
                 console.log('[App] Completing interrupted re-encryption sync to server...');
 
+                // Hold all sync until this finishes: until the server has the new key,
+                // writes under it would be refused (409) and lock the vault
+                this.lock('reencryption');
                 try {
+                    // The interrupted call may have committed after all (lost response)
+                    const saltResponse = await ApiClient.getSalt();
+                    if (saltResponse?.data?.salt === backup.new_salt) {
+                        await LocalDB.saveOfflineAuth(backup.new_salt, backup.new_kdf);
+                        await LocalDB.clearReencryptionBackup();
+                        console.log('[App] Re-encryption had already committed on the server');
+                        return;
+                    }
+
                     // Read all re-encrypted data from IndexedDB
                     const items = await LocalDB.getAll(LocalDB.STORES.ITEMS);
                     const folders = await LocalDB.getAll(LocalDB.STORES.FOLDERS);
@@ -1688,8 +1717,24 @@ const App = {
                     console.log('[App] Re-encryption recovery sync complete');
                 } catch (syncError) {
                     console.error('[App] Recovery sync to server failed:', syncError);
-                    // Don't clear backup - will retry on next unlock
-                    // User can still use the app (IndexedDB data is valid)
+
+                    if (syncError && syncError.status === 409) {
+                        // The server vault changed meanwhile (another device added items
+                        // under the old key), so this change can never complete: retrying
+                        // would fail forever. The server copy, under the previous key, is
+                        // complete and wins. Drop the half-done change and lock; unlocking
+                        // with the previous vault key re-syncs from the server.
+                        const current = await ApiClient.getSalt().catch(() => null);
+                        if (current?.data?.salt) {
+                            await LocalDB.saveOfflineAuth(current.data.salt, current.data.kdf);
+                        }
+                        await LocalDB.clearReencryptionBackup();
+                        Toast.error('Your vault key change was interrupted and could not be finished. Unlock with your previous vault key, then change it again.', 10000);
+                        await this.lockVault();
+                    }
+                    // Otherwise keep the backup: retried on next unlock
+                } finally {
+                    if (this.state.lockReason === 'reencryption') this.unlock();
                 }
             } else {
                 // Either:
@@ -1817,7 +1862,7 @@ const App = {
                         }
 
                         if (result.conflicts > 0) {
-                            Toast.info(`${result.conflicts} conflict(s) resolved - server version kept`);
+                            Toast.info(`${result.conflicts} item(s) were also changed on another device. Your version was saved as a "(conflict copy)".`, 8000);
                         }
 
                         if (result.failed > 0) {
@@ -1975,6 +2020,14 @@ const App = {
             this.state.isSyncing = true;
             this.updateSyncIndicator(true);
 
+            // A failed sync at unlock (5xx, timeout) put the vault in offline mode while
+            // the device stayed online, so no online transition ever cleared it and
+            // every change queued forever. Cloud mode + online = try the server again.
+            if (typeof Vault !== 'undefined' && Vault.isOffline()
+                && typeof Connectivity !== 'undefined' && Connectivity.isOnline()) {
+                Vault.setOfflineMode(false);
+            }
+
             // First sync any pending offline changes
             if (typeof Vault !== 'undefined' && typeof LocalDB !== 'undefined') {
                 const hasPending = await Vault.hasPendingChanges();
@@ -1983,7 +2036,7 @@ const App = {
                     const result = await Vault.syncPendingChanges();
 
                     if (result.conflicts > 0) {
-                        Toast.info(`${result.conflicts} conflict(s) resolved - server version kept`);
+                        Toast.info(`${result.conflicts} item(s) were also changed on another device. Your version was saved as a "(conflict copy)".`, 8000);
                     }
                 }
             }
@@ -2231,6 +2284,21 @@ const App = {
     },
 
     /**
+     * The server refused a write because the master key changed on another device.
+     * Lock right away; unlocking derives the key from the server's current salt.
+     */
+    async handleVaultKeyChanged() {
+        if (!this.state.isUnlocked || this._handlingKeyChange) return;
+        this._handlingKeyChange = true;
+        try {
+            Toast.error('Your vault key was changed on another device. Unlock with the new vault key.', 8000);
+            await this.lockVault();
+        } finally {
+            this._handlingKeyChange = false;
+        }
+    },
+
+    /**
      * Lock the vault
      */
     async lockVault() {
@@ -2242,6 +2310,7 @@ const App = {
 
         this.closeAllOverlaysForce();
         this.state.isUnlocked = false;
+        SessionTimeout.stop(); // a manual lock must not leave the idle timer running
         if (typeof Biometric !== 'undefined') Biometric.suppressAutoUnlock();
         await Vault.lock();
         this.showView('unlock');
@@ -2253,8 +2322,8 @@ const App = {
     async logout() {
         const isLocalMode = this.state.isLocalMode || localStorage.getItem('keyhive_mode') === 'local';
 
-        // Biometric credentials persist across logout — only reset on account change
-        // (handled by Biometric.checkAccountChanged() on next unlock)
+        // Biometric credentials persist across logout; they are only ever used for the
+        // account that stored them (Biometric._isForCurrentAccount)
         if (typeof Biometric !== 'undefined') Biometric.suppressAutoUnlock();
 
         // Lock crypto (clear derived keys)
@@ -2281,8 +2350,11 @@ const App = {
                 console.warn('[App] API logout failed:', e);
             }
 
-            // Delete cloud user's IndexedDB
-            if (typeof LocalDB !== 'undefined') {
+            // Delete cloud user's IndexedDB - and ONLY a cloud one: after a mode switch
+            // the open database can still be the local vault (keyhive_local), and
+            // deleting it would destroy a vault that exists nowhere else.
+            const openDb = typeof LocalDB !== 'undefined' ? LocalDB.getDatabaseName() : null;
+            if (openDb && openDb.startsWith('keyhive_cloud_')) {
                 try {
                     await LocalDB.deleteDatabase();
                     console.log('[App] Deleted cloud user IndexedDB on logout');
@@ -2497,7 +2569,8 @@ const App = {
         // Bind sync button
         document.getElementById('offlineSyncBtn')?.addEventListener('click', async () => {
             if (typeof Vault !== 'undefined' && typeof Connectivity !== 'undefined') {
-                if (Connectivity.isOnline()) {
+                // Ask the server now instead of trusting a stale "offline"
+                if (Connectivity.isOnline() || await Connectivity.checkServerConnection()) {
                     const btn = document.getElementById('offlineSyncBtn');
                     btn.textContent = 'Syncing...';
                     btn.disabled = true;

@@ -28,84 +28,98 @@ const PasswordGenerator = {
         minLowercase: 0,
     },
 
+    // Character classes in generation order: option flag, min-count option, label
+    charClasses: [
+        { key: 'uppercase', min: 'minUppercase', label: 'uppercase letters' },
+        { key: 'lowercase', min: 'minLowercase', label: 'lowercase letters' },
+        { key: 'numbers', min: 'minNumbers', label: 'numbers' },
+        { key: 'symbols', min: 'minSymbols', label: 'symbols' },
+    ],
+
+    /**
+     * Usable characters of one class after exclusions
+     * (ambiguous characters never occur in the symbol set)
+     * @param {string} key - charsets key
+     * @param {Object} opts - Full options
+     * @returns {string}
+     */
+    classChars(key, opts) {
+        let chars = this.charsets[key];
+        if (opts.excludeAmbiguous) {
+            chars = this.removeChars(chars, this.charsets.ambiguous);
+        }
+        return this.removeChars(chars, opts.excludeChars || '');
+    },
+
+    /**
+     * Check options for contradictions
+     * @param {Object} options - Generation options
+     * @returns {string|null} - User-facing problem description, or null when valid
+     */
+    validate(options = {}) {
+        const opts = { ...this.defaultOptions, ...options };
+        const length = Number(opts.length);
+        if (!Number.isInteger(length) || length < 1) {
+            return 'Password length must be at least 1';
+        }
+
+        let pool = '';
+        let required = 0;
+        for (const { key, min, label } of this.charClasses) {
+            const minCount = Math.max(0, parseInt(opts[min], 10) || 0);
+            if (!opts[key]) {
+                if (minCount > 0) return `Minimum ${label} is set, but ${label} are turned off`;
+                continue;
+            }
+            const chars = this.classChars(key, opts);
+            if (minCount > 0 && chars.length === 0) {
+                return `Minimum ${label} is set, but all ${label} are excluded`;
+            }
+            pool += chars;
+            required += minCount;
+        }
+
+        if (pool.length === 0) {
+            return 'No characters left to use: enable a character type or exclude fewer characters';
+        }
+        if (required > length) {
+            return `Minimums add up to ${required} characters, more than the length of ${length}`;
+        }
+        return null;
+    },
+
     /**
      * Generate a password
      * @param {Object} options - Generation options
      * @returns {string} - Generated password
+     * @throws {Error} when the options contradict each other (see validate())
      */
     generate(options = {}) {
         const opts = { ...this.defaultOptions, ...options };
 
-        // Build character pool
+        const problem = this.validate(opts);
+        if (problem) {
+            throw new Error(problem);
+        }
+
+        // Build character pool and the required characters per class
         let pool = '';
         const requiredChars = [];
 
-        if (opts.uppercase) {
-            let chars = this.charsets.uppercase;
-            if (opts.excludeAmbiguous) {
-                chars = this.removeChars(chars, this.charsets.ambiguous);
-            }
-            chars = this.removeChars(chars, opts.excludeChars);
+        for (const { key, min } of this.charClasses) {
+            if (!opts[key]) continue;
+            const chars = this.classChars(key, opts);
             pool += chars;
 
-            // Add required uppercase characters
-            for (let i = 0; i < opts.minUppercase; i++) {
+            const minCount = Math.max(0, parseInt(opts[min], 10) || 0);
+            for (let i = 0; i < minCount; i++) {
                 requiredChars.push(this.randomChar(chars));
             }
-        }
-
-        if (opts.lowercase) {
-            let chars = this.charsets.lowercase;
-            if (opts.excludeAmbiguous) {
-                chars = this.removeChars(chars, this.charsets.ambiguous);
-            }
-            chars = this.removeChars(chars, opts.excludeChars);
-            pool += chars;
-
-            // Add required lowercase characters
-            for (let i = 0; i < opts.minLowercase; i++) {
-                requiredChars.push(this.randomChar(chars));
-            }
-        }
-
-        if (opts.numbers) {
-            let chars = this.charsets.numbers;
-            if (opts.excludeAmbiguous) {
-                chars = this.removeChars(chars, this.charsets.ambiguous);
-            }
-            chars = this.removeChars(chars, opts.excludeChars);
-            pool += chars;
-
-            // Add required number characters
-            for (let i = 0; i < opts.minNumbers; i++) {
-                requiredChars.push(this.randomChar(chars));
-            }
-        }
-
-        if (opts.symbols) {
-            let chars = this.charsets.symbols;
-            chars = this.removeChars(chars, opts.excludeChars);
-            pool += chars;
-
-            // Add required symbol characters
-            for (let i = 0; i < opts.minSymbols; i++) {
-                requiredChars.push(this.randomChar(chars));
-            }
-        }
-
-        if (pool.length === 0) {
-            throw new Error('At least one character type must be enabled');
-        }
-
-        // Calculate remaining length
-        const remainingLength = opts.length - requiredChars.length;
-
-        if (remainingLength < 0) {
-            throw new Error('Password length is too short for minimum requirements');
         }
 
         // Generate remaining characters
         const password = [...requiredChars];
+        const remainingLength = Number(opts.length) - requiredChars.length;
         for (let i = 0; i < remainingLength; i++) {
             password.push(this.randomChar(pool));
         }
@@ -156,6 +170,9 @@ const PasswordGenerator = {
      * @returns {string}
      */
     randomChar(pool) {
+        if (!pool) {
+            throw new Error('Cannot pick a character from an empty set');
+        }
         return pool[this.randomInt(0, pool.length - 1)];
     },
 

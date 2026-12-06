@@ -21,6 +21,12 @@ const SettingsCloud = {
      * Initialize the settings page
      */
     async init() {
+        // This object outlives logout: start from a clean slate so one account never
+        // sees another's 2FA status or avatar when a load fails or runs offline
+        this.settings = { session_timeout: 15, theme: 'system' };
+        this.twoFactorStatus = null;
+        this.userAvatar = null;
+
         this.render();
         this.bindEvents();
         this.bindConnectivityListener();
@@ -154,22 +160,6 @@ const SettingsCloud = {
                                 <span class="settings-item-label">Account Status</span>
                                 <span class="settings-item-hint" id="mobileAccountStatus">Loading...</span>
                             </div>
-                        </div>
-                        <div class="settings-item clickable" id="mobileAccountSettings">
-                            <div class="settings-item-icon">
-                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                    <circle cx="12" cy="12" r="10"></circle>
-                                    <line x1="2" y1="12" x2="22" y2="12"></line>
-                                    <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path>
-                                </svg>
-                            </div>
-                            <div class="settings-item-content">
-                                <span class="settings-item-label">Account Settings</span>
-                                <span class="settings-item-hint">Visit <a href="${Config.APP_URL}" target="_blank" style="color: var(--accent); text-decoration: none;">${Config.WEB_APP_DOMAIN}</a> to manage</span>
-                            </div>
-                            <svg class="settings-item-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                <polyline points="9 18 15 12 9 6"></polyline>
-                            </svg>
                         </div>
                         ` : ''}
                     </div>
@@ -664,11 +654,6 @@ const SettingsCloud = {
             } catch (err) {
                 Toast.error(err.message || 'Failed to open subscription portal');
             }
-        });
-
-        // Mobile: open account settings in browser
-        document.getElementById('mobileAccountSettings')?.addEventListener('click', () => {
-            window.open(Config.APP_URL, '_blank');
         });
 
         // Export data
@@ -1249,121 +1234,10 @@ const SettingsCloud = {
     },
 
     /**
-     * Show change shortcut popup (Desktop app only)
+     * Show change shortcut popup (Desktop app only) - shared in SettingsBase
      */
     showChangeShortcutPopup() {
-        if (!Platform.isDesktop()) return;
-
-        const currentShortcut = Platform.getSettings()?.shortcut || 'Ctrl+Alt+Z';
-        let capturedShortcut = currentShortcut;
-        let isCapturing = false;
-        let keyHandler = null;
-
-        const popup = Popup.open({
-            title: 'Change Toggle Shortcut',
-            body: `
-                <p class="popup-description">
-                    Press the key combination you want to use to show/hide KeyHive.
-                </p>
-                <div class="shortcut-capture-box" id="shortcutCaptureBox">
-                    <span class="shortcut-display" id="shortcutDisplay">${Utils.escapeHtml(currentShortcut)}</span>
-                    <span class="shortcut-hint">Click here and press keys</span>
-                </div>
-                <p class="settings-section-note" style="margin-top: var(--space-3);">
-                    Use combinations with Ctrl, Alt, or Shift. Example: Ctrl+Alt+P
-                </p>
-            `,
-            buttons: [
-                { text: 'Cancel', type: 'secondary', isCancel: true, id: 'cancelBtn' },
-                {
-                    text: 'Save',
-                    type: 'primary',
-                    id: 'saveBtn',
-                    onClick: async () => {
-                        if (capturedShortcut === currentShortcut) {
-                            return true; // No changes, just close
-                        }
-
-                        const result = await Platform.setShortcut(capturedShortcut);
-
-                        if (result.success) {
-                            // Update the hint in settings
-                            const shortcutHint = document.getElementById('currentShortcut');
-                            if (shortcutHint) {
-                                shortcutHint.textContent = capturedShortcut;
-                            }
-                            Toast.success('Shortcut updated');
-                            return true;
-                        } else {
-                            Toast.error(result.error || 'Failed to set shortcut');
-                            return false;
-                        }
-                    }
-                }
-            ],
-            onOpen: (api) => {
-                const captureBox = api.querySelector('#shortcutCaptureBox');
-                const display = api.querySelector('#shortcutDisplay');
-
-                // Handle key capture
-                keyHandler = (e) => {
-                    if (!isCapturing) return;
-
-                    e.preventDefault();
-                    e.stopPropagation();
-
-                    // Build shortcut string
-                    const parts = [];
-                    if (e.ctrlKey) parts.push('Ctrl');
-                    if (e.altKey) parts.push('Alt');
-                    if (e.shiftKey) parts.push('Shift');
-
-                    // Get the key (ignore modifier-only presses)
-                    const key = e.key;
-                    if (!['Control', 'Alt', 'Shift', 'Meta'].includes(key)) {
-                        // Normalize key name
-                        let keyName = key.length === 1 ? key.toUpperCase() : key;
-
-                        // Handle special keys
-                        const keyMap = {
-                            'ArrowUp': 'Up',
-                            'ArrowDown': 'Down',
-                            'ArrowLeft': 'Left',
-                            'ArrowRight': 'Right',
-                            ' ': 'Space',
-                            'Escape': 'Esc'
-                        };
-                        keyName = keyMap[key] || keyName;
-
-                        parts.push(keyName);
-
-                        // Must have at least one modifier
-                        if (parts.length >= 2) {
-                            capturedShortcut = parts.join('+');
-                            display.textContent = capturedShortcut;
-                            captureBox.classList.remove('capturing');
-                            captureBox.classList.add('captured');
-                            isCapturing = false;
-                        }
-                    }
-                };
-
-                // Start capture on click
-                captureBox.addEventListener('click', () => {
-                    isCapturing = true;
-                    captureBox.classList.add('capturing');
-                    captureBox.classList.remove('captured');
-                    display.textContent = 'Press keys...';
-                });
-
-                document.addEventListener('keydown', keyHandler);
-            },
-            onClose: () => {
-                if (keyHandler) {
-                    document.removeEventListener('keydown', keyHandler);
-                }
-            }
-        });
+        SettingsBase.showChangeShortcutPopup();
     },
 
     /**
@@ -1417,12 +1291,9 @@ const SettingsCloud = {
         }
         overlay._reencryptInProgress = false;
 
-        // Delete existing recovery codes (they're now invalid)
+        // The server deleted the recovery codes with the key change (they wrapped the old key)
         const hadRecoveryCodes = (this.settings.recovery_codes_count || 0) > 0;
-        if (hadRecoveryCodes) {
-            ApiClient.deleteRecoveryCodes().catch(err => console.error('Failed to delete recovery codes:', err));
-            this.settings.recovery_codes_count = 0;
-        }
+        this.settings.recovery_codes_count = 0;
 
         const content = overlay.querySelector('.reencrypt-content');
         const progressFill = overlay.querySelector('.reencrypt-progress-fill');

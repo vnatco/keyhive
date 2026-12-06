@@ -87,6 +87,10 @@ class NextcloudPasswordsImporter {
             updated_at: f.edited ? new Date(f.edited * 1000).toISOString() : null
         }));
 
+        // Nextcloud custom field type -> KeyHive custom field type
+        // (KeyHive types: text, secret, email, url; NC 'data' and anything unknown -> text)
+        const CUSTOM_FIELD_TYPES = { text: 'text', secret: 'secret', email: 'email', url: 'url' };
+
         // Convert passwords to items
         const items = ncPasswords.map(pwd => {
             const customFields = [];
@@ -95,16 +99,16 @@ class NextcloudPasswordsImporter {
                     if (cf.type === 'file') continue;
                     customFields.push({
                         label: cf.label || '',
-                        type: cf.type === 'secret' ? 'password' : 'text',
+                        type: CUSTOM_FIELD_TYPES[cf.type] || 'text',
                         value: cf.value || ''
                     });
                 }
             }
 
-            let tags = '';
-            if (Array.isArray(pwd.tags) && pwd.tags.length > 0) {
-                tags = pwd.tags.map(id => tagMap.get(id)).filter(Boolean).join(', ');
-            }
+            // Tags are stored as an array of labels
+            const tags = Array.isArray(pwd.tags)
+                ? pwd.tags.map(id => tagMap.get(id)).filter(Boolean)
+                : [];
 
             const itemData = {
                 name: pwd.label || 'Unnamed',

@@ -17,6 +17,7 @@ const GeneratorPage = {
     },
     generatedPassword: '',
     callback: null,
+    _lastOptionsProblem: null, // last invalid-options message shown (avoids toast spam)
 
     // Slider breakpoints: [sliderValue, lengthValue]
     sliderBreakpoints: [[0, 4], [25, 16], [50, 32], [75, 64], [100, 128]],
@@ -593,12 +594,22 @@ const GeneratorPage = {
 
     /**
      * Generate password
+     * Contradictory options (minimums longer than the password, a minimum for a
+     * turned-off or fully excluded type, nothing left to pick from) produce no
+     * password and a toast, never a password that breaks the options.
      */
     generate() {
-        if (typeof PasswordGenerator !== 'undefined') {
-            this.generatedPassword = PasswordGenerator.generate(this.options);
+        const problem = PasswordGenerator.validate(this.options);
+        if (problem) {
+            this.generatedPassword = '';
+            // Inputs fire per keystroke: only toast when the problem changes
+            if (problem !== this._lastOptionsProblem) {
+                Toast.warning(problem);
+            }
+            this._lastOptionsProblem = problem;
         } else {
-            this.generatedPassword = this.fallbackGenerate();
+            this._lastOptionsProblem = null;
+            this.generatedPassword = PasswordGenerator.generate(this.options);
         }
 
         this.updateDisplay();
@@ -606,35 +617,6 @@ const GeneratorPage = {
 
         // Update highlight when generating (page might have just become visible)
         requestAnimationFrame(() => this.updateLengthHighlight());
-    },
-
-    /**
-     * Fallback password generator
-     * @returns {string}
-     */
-    fallbackGenerate() {
-        let chars = '';
-        if (this.options.uppercase) chars += 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-        if (this.options.lowercase) chars += 'abcdefghijklmnopqrstuvwxyz';
-        if (this.options.numbers) chars += '0123456789';
-        if (this.options.symbols) chars += '!@#$%^&*()_+-=[]{}|;:,.<>?';
-
-        if (this.options.excludeAmbiguous) {
-            chars = chars.replace(/[0OlI1]/g, '');
-        }
-
-        if (this.options.excludeChars) {
-            for (const c of this.options.excludeChars) {
-                chars = chars.replace(new RegExp(c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'), '');
-            }
-        }
-
-        if (!chars) return '';
-
-        const array = new Uint32Array(this.options.length);
-        crypto.getRandomValues(array);
-
-        return Array.from(array, num => chars[num % chars.length]).join('');
     },
 
     /**

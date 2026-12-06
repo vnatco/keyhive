@@ -129,9 +129,10 @@ const Vault = {
      * Sync data from server to IndexedDB
      * @private
      */
-    async _syncFromServer() {
-        // CRITICAL: Never sync during locked operations
-        if (typeof App !== 'undefined' && App.isLocked()) {
+    async _syncFromServer({ duringLock = false } = {}) {
+        // CRITICAL: Never sync during locked operations, except when the operation
+        // holding the lock asks for it (re-encryption pulls the server copy first)
+        if (!duringLock && typeof App !== 'undefined' && App.isLocked()) {
             console.log('[Vault] Sync from server blocked - ' + (App.getLockReason() || 'operation') + ' in progress');
             return;
         }
@@ -480,36 +481,22 @@ const Vault = {
                 throw new Error('Cannot delete default vault');
             }
 
-            // Hard delete: cascade delete all children (folders and items in this vault)
-            const folders = await LocalDB.getFoldersByVault(id);
-            const allItems = [];
-
-            // Get items in vault root
-            const rootItems = await LocalDB.getItemsByFolder(id);
-            allItems.push(...rootItems);
-
-            // Get items in subfolders
-            for (const folder of folders) {
-                const items = await LocalDB.getItemsByFolder(folder.id);
-                allItems.push(...items);
+            // Hard delete: cascade delete all children (folders and items in this vault),
+            // including ones already in the trash
+            const { folderIds, itemIds } = await this._collectSubtreeForHardDelete(id);
+            for (const itemId of itemIds) {
+                await LocalDB.hardDeleteItem(itemId);
             }
-
-            // Delete all items
-            for (const item of allItems) {
-                await LocalDB.hardDeleteItem(item.id);
-            }
-
-            // Delete all subfolders
-            for (const folder of folders) {
-                await LocalDB.hardDeleteFolder(folder.id);
+            for (const folderId of folderIds) {
+                await LocalDB.hardDeleteFolder(folderId);
             }
 
             // Delete the vault itself
             await LocalDB.hardDeleteVault(id);
 
             console.log('[Vault] Deleted vault and contents:', id, {
-                folders: folders.length,
-                items: allItems.length
+                folders: folderIds.length,
+                items: itemIds.length
             });
 
             // 2. Cloud mode: sync to server or queue
@@ -897,22 +884,18 @@ const Vault = {
         if (typeof App !== 'undefined') App.lock('delete');
 
         try {
-            // Hard delete: cascade delete all children
-            const foldersToDelete = await this._collectFoldersRecursive(id);
-            const itemsToDelete = [];
-            for (const folderId of foldersToDelete) {
-                const items = await LocalDB.getItemsByFolder(folderId);
-                itemsToDelete.push(...items);
+            // Hard delete: cascade delete all children, including ones already in the trash
+            const { folderIds, itemIds } = await this._collectSubtreeForHardDelete(id);
+            for (const itemId of itemIds) {
+                await LocalDB.hardDeleteItem(itemId);
             }
-            for (const item of itemsToDelete) {
-                await LocalDB.hardDeleteItem(item.id);
-            }
-            for (const folderId of [...foldersToDelete].reverse()) {
+            for (const folderId of folderIds) {
                 await LocalDB.hardDeleteFolder(folderId);
             }
+            await LocalDB.hardDeleteFolder(id);
             console.log('[Vault] Deleted folder and contents:', id, {
-                folders: foldersToDelete.length,
-                items: itemsToDelete.length
+                folders: folderIds.length,
+                items: itemIds.length
             });
 
             // 2. Cloud mode: sync to server or queue
@@ -996,20 +979,25 @@ const Vault = {
     },
 
     /**
-     * Recursively collect folder and all its subfolders
-     * @param {string} folderId
-     * @returns {Promise<string[]>} Array of folder IDs (parent first, then children)
+     * Collect everything under a folder or vault for a permanent delete,
+     * INCLUDING descendants and items that are already soft-deleted (otherwise
+     * they would be left behind as orphans after their parent is gone).
+     * @param {string} rootId - Folder or vault ID (not included in folderIds)
+     * @returns {Promise<{folderIds: string[], itemIds: string[]}>} folderIds deepest first
      */
-    async _collectFoldersRecursive(folderId) {
-        const result = [folderId];
-        const subfolders = await LocalDB.getSubfolders(folderId);
+    async _collectSubtreeForHardDelete(rootId) {
+        // getFolderDescendants reads raw records, so trashed descendants are included
+        const descendants = await this.getFolderDescendants(rootId);
+        const folderIds = descendants.map(f => f.id);
 
-        for (const subfolder of subfolders) {
-            const childFolders = await this._collectFoldersRecursive(subfolder.id);
-            result.push(...childFolders);
-        }
+        const allItems = await LocalDB.getAll(LocalDB.STORES.ITEMS);
+        const containerIds = new Set([rootId, ...folderIds].map(String));
+        const itemIds = allItems
+            .filter(i => containerIds.has(String(i.folder_id)))
+            .map(i => i.id);
 
-        return result;
+        // Deepest folders first (BFS order reversed)
+        return { folderIds: folderIds.reverse(), itemIds };
     },
 
     /**
@@ -1129,7 +1117,7 @@ const Vault = {
             if (data.username && data.username.toLowerCase().includes(lowerQuery)) return true;
             if (data.issuer && data.issuer.toLowerCase().includes(lowerQuery)) return true;
             if (data.content && data.content.toLowerCase().includes(lowerQuery)) return true;
-            if (data.tags && data.tags.some(t => t.toLowerCase().includes(lowerQuery))) return true;
+            if (SearchUtils.normalizeTags(data.tags).some(t => t.toLowerCase().includes(lowerQuery))) return true;
 
             return false;
         });
@@ -1621,7 +1609,28 @@ const Vault = {
         this._isSyncing = true;
 
         try {
-            const { creates, updates, orders, deletes } = await LocalDB.getPendingChangesSorted();
+            let { creates, updates, orders, deletes } = await LocalDB.getPendingChangesSorted();
+
+            // Changes queued under a master key that has since been replaced carry
+            // ciphertext nobody can decrypt any more; sending them would store garbage.
+            const staleKey = (change) => {
+                const d = change.data || {};
+                return change.key_salt && typeof CryptoAPI !== 'undefined' && CryptoAPI.activeSalt
+                    && change.key_salt !== CryptoAPI.activeSalt
+                    && (d.encrypted_data || d.encrypted_name || d.encrypted_icon);
+            };
+            const stale = [...creates, ...updates].filter(staleKey);
+            if (stale.length > 0) {
+                for (const change of stale) {
+                    await LocalDB.removePendingChange(change.id);
+                }
+                creates = creates.filter(c => !staleKey(c));
+                updates = updates.filter(c => !staleKey(c));
+                if (typeof Toast !== 'undefined') {
+                    Toast.error(`${stale.length} offline change(s) made before your vault key changed could not be saved.`, 10000);
+                }
+            }
+
             const totalChanges = creates.length + updates.length + orders.length + deletes.length;
 
             if (totalChanges === 0) {
@@ -1637,9 +1646,26 @@ const Vault = {
 
             let synced = 0, failed = 0, conflicts = 0;
 
+            // Ciphertext may only go out under the key it was encrypted with. Stop as
+            // soon as the vault locks (e.g. the server said the key changed elsewhere:
+            // the lock clears the key, and later requests would carry no key tag),
+            // and drop any change whose key is no longer the active one.
+            const keyChangedError = (e) => e && e.status === 409 && e.data?.error === 'vault_key_changed';
+            const mayStillSend = async (change) => {
+                if (!(await CryptoAPI.isUnlocked())) return false;
+                if (staleKey(change)) {
+                    await LocalDB.removePendingChange(change.id);
+                    return null; // skip this one, keep going
+                }
+                return true;
+            };
+
             // Step 1: Sync creates (vaults/folders first, then items)
             // IDs are permanent UUIDs - server accepts client-provided IDs
             for (const change of creates) {
+                const ok = await mayStillSend(change);
+                if (ok === false) break;
+                if (ok === null) continue;
                 try {
                     await this._syncCreate(change);
                     synced++;
@@ -1654,19 +1680,30 @@ const Vault = {
                     } else {
                         console.error('[Vault] Create sync failed:', change, e);
                         failed++;
+                        if (keyChangedError(e)) break;
                     }
                 }
             }
 
             // Step 2: Sync updates
             for (const change of updates) {
+                const ok = await mayStillSend(change);
+                if (ok === false) break;
+                if (ok === null) continue;
                 try {
                     await this._syncUpdate(change);
                     synced++;
                     await LocalDB.removePendingChange(change.id);
                 } catch (e) {
+                    if (e && e.status === 409 && e.data?.error === 'conflict') {
+                        await this._resolveItemConflict(change, e.data.data?.item);
+                        await LocalDB.removePendingChange(change.id);
+                        conflicts++;
+                        continue;
+                    }
                     console.error('[Vault] Update sync failed:', change, e);
                     failed++;
+                    if (keyChangedError(e)) break;
                 }
             }
 
@@ -1818,7 +1855,9 @@ const Vault = {
             }
 
             case 'item': {
-                // Get local record for item_type and updated_at
+                // Get local record for item_type, updated_at and the version edited.
+                // (The local record keeps the version it was edited on: a full sync
+                // does not replace records with a pending change.)
                 const localItem = await LocalDB.getItem(entity_id);
                 const response = await ApiClient.updateItem(
                     entity_id,
@@ -1827,11 +1866,65 @@ const Vault = {
                     null, // sortOrder
                     localItem?.item_type,
                     data.deleted_at, // null = restore, timestamp = soft delete
-                    localItem?.updated_at
+                    localItem?.updated_at,
+                    localItem?.version
                 );
                 if (!response.success) throw new Error(response.message);
+
+                // Adopt the server's new version, or the next edit looks like a conflict
+                const newVersion = response.data?.item?.version;
+                if (newVersion != null) {
+                    const latest = await LocalDB.getItem(entity_id);
+                    if (latest) await LocalDB.saveItem({ ...latest, version: newVersion });
+                }
                 break;
             }
+        }
+    },
+
+    /**
+     * Another device saved this item after the version this device edited.
+     * Keep both: the other device's version stays as the item, and this
+     * device's edit becomes a new "(conflict copy)" item. File items keep the
+     * server version only (a copy would have no file content behind it).
+     * @private
+     */
+    async _resolveItemConflict(change, serverItem) {
+        const localItem = await LocalDB.getItem(change.entity_id);
+
+        if (localItem && localItem.item_type !== 'file' && change.data?.encrypted_data) {
+            const mine = await Encryption.decryptObject(change.data.encrypted_data);
+
+            // Only a real content difference deserves a copy. Background breach-check
+            // results (_breach) are recomputed anyway; a copy for them would only
+            // duplicate items nobody edited.
+            let theirs = null;
+            try {
+                theirs = serverItem?.encrypted_data ? await Encryption.decryptObject(serverItem.encrypted_data) : null;
+            } catch (e) {
+                theirs = null;
+            }
+            // Canonical JSON (keys sorted at every depth) so key order never matters
+            const canonical = (v) => {
+                if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
+                if (v && typeof v === 'object') {
+                    return `{${Object.keys(v).sort().map(k => `${JSON.stringify(k)}:${canonical(v[k])}`).join(',')}}`;
+                }
+                return JSON.stringify(v === undefined ? null : v);
+            };
+            const content = (obj) => {
+                const { _breach, ...rest } = obj || {};
+                return canonical(rest);
+            };
+
+            if (!theirs || content(mine) !== content(theirs)) {
+                mine.name = `${mine.name || 'Untitled'} (conflict copy)`;
+                await this.createItem(localItem.item_type, mine, localItem.folder_id, { localOnly: true });
+            }
+        }
+
+        if (serverItem) {
+            await LocalDB.saveItem({ ...serverItem, _localUpdatedAt: DateUtils.now() });
         }
     },
 

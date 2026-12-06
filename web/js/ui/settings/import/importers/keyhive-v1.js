@@ -287,7 +287,7 @@ class KeyHiveV1Importer {
             this.hasConflictItems = totalConflicts > 0;
             this.updateConflictItems = true;
 
-            this.hasOrphanedItems = ImportRenderer.getOrphanedItems(this.decryptedImportData, null).length > 0;
+            this.hasOrphanedItems = BaseImporter.getOrphanedItems(this.decryptedImportData, null).length > 0;
             this.importOrphanedItemsFlag = false;
 
             this._showAnalysisPhase();
@@ -300,7 +300,7 @@ class KeyHiveV1Importer {
 
     _showAnalysisPhase() {
         const a = this.analysis;
-        const orphanedCount = ImportRenderer.getOrphanedItems(this.decryptedImportData, null).length;
+        const orphanedCount = BaseImporter.getOrphanedItems(this.decryptedImportData, null).length;
         const newCount = a.folders.new.length + a.items.new.length;
         const conflictCount = a.folders.conflicts.length + a.items.conflicts.length;
         const restoringCount = a.restoring.length;
@@ -421,7 +421,7 @@ class KeyHiveV1Importer {
         const a = this.analysis;
         const newCount = a.folders.new.length + a.items.new.length;
         const conflictCount = a.folders.conflicts.length + a.items.conflicts.length;
-        const orphanedCount = ImportRenderer.getOrphanedItems(this.decryptedImportData, null).length;
+        const orphanedCount = BaseImporter.getOrphanedItems(this.decryptedImportData, null).length;
         const restoringCount = a.restoring.length;
 
         const includeConflicts = updateConflictsCheckbox?.checked || false;
@@ -474,7 +474,7 @@ class KeyHiveV1Importer {
 
             if (this.importOrphanedItemsFlag) {
                 this.controller.showProgress(78, 'Importing orphaned items...');
-                const orphanedItems = ImportRenderer.getOrphanedItems(this.decryptedImportData, null);
+                const orphanedItems = BaseImporter.getOrphanedItems(this.decryptedImportData, null);
                 await this.controller.importOrphanedItems(orphanedItems, results, now, isCloudMode);
                 this.controller.showProgress(82, 'Orphaned items imported');
             }

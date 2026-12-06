@@ -7,6 +7,12 @@ const Clipboard = {
     // Timeout handle for clearing
     _clearTimeout: null,
 
+    // Sensitive text we copied and still owe a clear for (null = nothing pending)
+    _pendingText: null,
+
+    // Focus/visibility listener that retries a clear the browser refused
+    _retryHandler: null,
+
     // Default auto-clear delay (30 seconds)
     AUTO_CLEAR_DELAY: 30000,
 
@@ -21,7 +27,11 @@ const Clipboard = {
             await navigator.clipboard.writeText(text);
 
             if (sensitive) {
+                this._pendingText = text;
                 this.scheduleAutoClear();
+            } else {
+                // The previous secret (if any) is no longer on the clipboard
+                this.cancelAutoClear();
             }
 
             return true;
@@ -35,32 +45,42 @@ const Clipboard = {
      * Schedule clipboard auto-clear
      */
     scheduleAutoClear() {
-        // Clear any existing timeout
+        // Clear any existing timeout and pending retry
         if (this._clearTimeout) {
             clearTimeout(this._clearTimeout);
         }
+        this._unbindRetry();
 
         // Schedule new clear
         this._clearTimeout = setTimeout(() => {
+            this._clearTimeout = null;
             this.clear();
         }, this.AUTO_CLEAR_DELAY);
     },
 
     /**
-     * Clear clipboard immediately
+     * Clear the clipboard if it still holds the sensitive text we copied.
+     * When the clipboard can be read without prompting and holds something else
+     * (the user copied something since), it is left alone. Browsers refuse
+     * clipboard writes while the window is unfocused; the clear is then retried
+     * as soon as the window regains focus or becomes visible.
      */
     async clear() {
-        try {
-            // Write empty string to clear
-            await navigator.clipboard.writeText('');
+        if (this._pendingText === null) return;
 
-            if (this._clearTimeout) {
-                clearTimeout(this._clearTimeout);
-                this._clearTimeout = null;
-            }
+        const current = await this._readIfPermitted();
+        if (current !== null && current !== this._pendingText) {
+            this._finish();
+            return;
+        }
+
+        try {
+            await navigator.clipboard.writeText('');
+            this._finish();
         } catch (error) {
-            // Clipboard clear failed (might be browser restriction)
-            console.warn('Could not clear clipboard:', error);
+            // Typically "Document is not focused": try again when the user is back
+            console.warn('Could not clear clipboard yet, will retry on focus:', error);
+            this._bindRetry();
         }
     },
 
@@ -72,6 +92,52 @@ const Clipboard = {
             clearTimeout(this._clearTimeout);
             this._clearTimeout = null;
         }
+        this._finish();
+    },
+
+    /**
+     * Read the clipboard only when that is already permitted (never triggers a
+     * permission prompt or paste menu)
+     * @returns {Promise<string|null>} Clipboard text, or null when not readable
+     */
+    async _readIfPermitted() {
+        try {
+            if (!navigator.permissions || !navigator.clipboard?.readText) return null;
+            const status = await navigator.permissions.query({ name: 'clipboard-read' });
+            if (status.state !== 'granted') return null;
+            return await navigator.clipboard.readText();
+        } catch (e) {
+            // Permission name unsupported (Firefox/Safari) or read refused
+            return null;
+        }
+    },
+
+    /**
+     * Retry the clear when the window regains focus or becomes visible
+     */
+    _bindRetry() {
+        if (this._retryHandler) return;
+        this._retryHandler = () => {
+            if (document.visibilityState === 'hidden') return;
+            this.clear();
+        };
+        window.addEventListener('focus', this._retryHandler);
+        document.addEventListener('visibilitychange', this._retryHandler);
+    },
+
+    _unbindRetry() {
+        if (!this._retryHandler) return;
+        window.removeEventListener('focus', this._retryHandler);
+        document.removeEventListener('visibilitychange', this._retryHandler);
+        this._retryHandler = null;
+    },
+
+    /**
+     * Nothing left to clear
+     */
+    _finish() {
+        this._pendingText = null;
+        this._unbindRetry();
     }
 };
 

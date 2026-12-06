@@ -153,8 +153,14 @@ const SearchPage = {
         }
 
         try {
-            this.items = await Vault.getItems() || [];
-            this.folders = await Vault.getFolders() || [];
+            const items = await Vault.getItems() || [];
+            const folders = await Vault.getFolders() || [];
+
+            // Hide anything inside a trashed (or orphaned) folder or vault: the
+            // getters only drop records that are themselves trashed
+            const tree = SearchUtils.folderTree(await LocalDB.getAll(LocalDB.STORES.FOLDERS));
+            this.items = items.filter(i => tree.isLive(i.folder_id));
+            this.folders = folders.filter(f => tree.isLive(f.id));
         } catch (e) {
             console.error('SearchPage: Failed to load data', e);
             this.items = [];
