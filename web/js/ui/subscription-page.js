@@ -47,6 +47,7 @@ const SubscriptionPage = {
                     <div class="auth-footer">
                         <p><a href="#" id="subSwitchToLocal">Switch to Local Mode</a></p>
                         <p><a href="#" id="subLogout">Logout</a></p>
+                        <p><a href="#" id="subDeleteAccount">Delete Account</a></p>
                     </div>
                 </div>
             </div>
@@ -207,6 +208,7 @@ const SubscriptionPage = {
                         ${skipLink}
                         <p class="auth-mode-switch"><a href="#" id="subSwitchToLocal">Switch to Local Mode</a></p>
                         <p><a href="#" id="subLogout">Logout</a></p>
+                        ${isNewRegistration ? '' : '<p><a href="#" id="subDeleteAccount">Delete Account</a></p>'}
                     </div>
                 </div>
             </div>
@@ -286,6 +288,14 @@ const SubscriptionPage = {
             if (typeof App !== 'undefined') {
                 await App.logout();
             }
+        });
+
+        // Delete account: a lapsed account must still be able to delete itself
+        // (App Store 5.1.1(v), GDPR). The API keeps that route open without a
+        // subscription; the popup is the one Settings uses.
+        document.getElementById('subDeleteAccount')?.addEventListener('click', (e) => {
+            e.preventDefault();
+            SettingsCloud.confirmDeleteAccount();
         });
     },
 

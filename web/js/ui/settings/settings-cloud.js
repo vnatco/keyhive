@@ -3178,9 +3178,19 @@ const SettingsCloud = {
     },
 
     /**
-     * Confirm and delete account
+     * Confirm and delete account. Shared by Settings and the inactive-account
+     * screen (SubscriptionPage), where the vault is still locked. The server needs
+     * only the account password; the vault key is asked as well, as an extra
+     * confirmation, only when the vault is unlocked to check it against.
      */
     async confirmDeleteAccount() {
+        const vaultUnlocked = typeof CryptoAPI !== 'undefined' && await CryptoAPI.isUnlocked();
+        const vaultKeyField = vaultUnlocked ? `
+                <div class="form-group">
+                    <label class="form-label" for="deleteMasterPassword">Vault Key</label>
+                    <input type="password" class="form-input" id="deleteMasterPassword" required autocomplete="new-password" placeholder="Enter your vault key">
+                </div>` : '';
+
         Popup.open({
             title: 'Delete Account',
             body: `
@@ -3191,11 +3201,7 @@ const SettingsCloud = {
                         <line x1="12" y1="17" x2="12.01" y2="17"></line>
                     </svg>
                     <p>This action cannot be undone. All your data will be permanently deleted.</p>
-                </div>
-                <div class="form-group">
-                    <label class="form-label" for="deleteMasterPassword">Vault Key</label>
-                    <input type="password" class="form-input" id="deleteMasterPassword" required autocomplete="new-password" placeholder="Enter your vault key">
-                </div>
+                </div>${vaultKeyField}
                 <div class="form-group">
                     <label class="form-label" for="deleteAccountPassword">Account Password</label>
                     <input type="password" class="form-input" id="deleteAccountPassword" required autocomplete="new-password" placeholder="Enter your account password">
@@ -3216,10 +3222,10 @@ const SettingsCloud = {
                     id: 'deleteBtn',
                     disabled: true,
                     onClick: async () => {
-                        const masterPassword = document.getElementById('deleteMasterPassword').value;
+                        const masterPassword = vaultUnlocked ? document.getElementById('deleteMasterPassword').value : null;
                         const accountPassword = document.getElementById('deleteAccountPassword').value;
 
-                        if (!masterPassword) {
+                        if (vaultUnlocked && !masterPassword) {
                             Toast.error('Vault key required');
                             return false;
                         }
@@ -3235,9 +3241,8 @@ const SettingsCloud = {
                         }
 
                         try {
-                            // Verify master password first
-                            const isValidMaster = await CryptoAPI.verifyMasterPassword(masterPassword);
-                            if (!isValidMaster) {
+                            // Verify master password first (only checkable while unlocked)
+                            if (vaultUnlocked && !await CryptoAPI.verifyMasterPassword(masterPassword)) {
                                 Toast.error('Incorrect vault key');
                                 return false;
                             }

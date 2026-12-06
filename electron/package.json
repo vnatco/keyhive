@@ -1,6 +1,6 @@
 {
   "name": "keyhive",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "description": "Zero-knowledge password manager with client-side encryption",
   "main": "main.js",
   "author": "KeyHive <contact@keyhive.app>",
