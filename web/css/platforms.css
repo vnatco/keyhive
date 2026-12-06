@@ -59,6 +59,32 @@
     min-height: 0;
 }
 
+/* The auth screens (sign-in, sign-up, vault key, recovery keys...) live outside
+   .page-content, so in the fixed frame each is its own scroller: exactly one frame
+   tall, scrolling when its content is taller. Without this the frame clipped every
+   screen taller than the phone, and the recovery-keys step's Continue button was
+   unreachable, so nobody could finish signing up in the app. #authContainer already
+   cancels the safe-area inset on native, so the frame is 100dvh minus the title bar
+   (Electron only). Vertical centering moves from justify-content to auto margins:
+   centered when short, top-aligned when long (centering would cut off the top). */
+[data-platform="ios"] .auth-page,
+[data-platform="android"] .auth-page,
+[data-platform="electron"] .auth-page {
+    height: calc(100dvh - var(--titlebar-height));
+    min-height: 0;
+    justify-content: flex-start;
+    overflow-y: auto;
+    overflow-x: hidden;
+    -webkit-overflow-scrolling: touch;
+}
+
+[data-platform="ios"] .auth-page > .auth-container,
+[data-platform="android"] .auth-page > .auth-container,
+[data-platform="electron"] .auth-page > .auth-container {
+    margin-top: auto;
+    margin-bottom: auto;
+}
+
 /* Scroll-under: the internal scroller reaches the screen bottom so the list scrolls
    UNDER the translucent pill. The bottom gutter lives on the scroller's CONTENT — not
    on .pages, which (being overflow:hidden here) would shrink the scroller and stop the
