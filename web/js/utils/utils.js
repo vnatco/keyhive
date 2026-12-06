@@ -286,6 +286,23 @@ const Utils = {
             default:
                 return 'Untitled';
         }
+    },
+
+    /**
+     * The data field getItemTitle() reads for this item, so a caller can change
+     * the title the user sees. A TOTP's title is its issuer, or its label when it
+     * has no issuer.
+     */
+    getItemTitleField(type, data) {
+        switch (type) {
+            case 'totp':
+                return data?.issuer || !data?.label ? 'issuer' : 'label';
+            case 'note':
+            case 'website':
+                return 'label';
+            default:
+                return 'name';
+        }
     }
 };
 

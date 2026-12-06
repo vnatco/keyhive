@@ -1849,13 +1849,16 @@ const HomePage = {
         const customIcon = data.custom_icon || null;
         const attachedTotp = data.attached_totp || null;
 
-        // Build subtitle with username and/or website
-        let subtitleParts = [];
+        // Subtitle: username, then the website. The website and its separator share one
+        // wrapper so CSS can drop both on phone widths, where username + website + 2FA
+        // code do not fit on one line (components.css, .card-website).
+        let subtitleHtml = '';
         if (username) {
-            subtitleParts.push(`<span class="card-username">${Utils.escapeHtml(username)}</span>`);
+            subtitleHtml += `<span class="card-username">${Utils.escapeHtml(username)}</span>`;
         }
         if (website) {
-            subtitleParts.push(`<a href="${Utils.escapeHtml(Utils.sanitizeUrl(website))}" class="card-website-link" target="_blank" rel="noopener" data-action="link">${Utils.escapeHtml(this.formatUrl(website))}</a>`);
+            const separator = username ? '<span class="card-separator">•</span>' : '';
+            subtitleHtml += `<span class="card-website">${separator}<a href="${Utils.escapeHtml(Utils.sanitizeUrl(website))}" class="card-website-link" target="_blank" rel="noopener" data-action="link">${Utils.escapeHtml(this.formatUrl(website))}</a></span>`;
         }
 
         // Render icon - custom or default
@@ -1885,7 +1888,7 @@ const HomePage = {
                 </div>
                 <div class="card-info">
                     <span class="card-name">${Utils.escapeHtml(name)}</span>
-                    ${subtitleParts.length > 0 || inlineTotpHtml ? `<span class="card-subtitle">${subtitleParts.join(' <span class="card-separator">•</span> ')}${inlineTotpHtml}</span>` : ''}
+                    ${subtitleHtml || inlineTotpHtml ? `<span class="card-subtitle${username || inlineTotpHtml ? '' : ' website-only'}">${subtitleHtml}${inlineTotpHtml}</span>` : ''}
                 </div>
                 <div class="card-actions">
                     <button class="card-action-btn card-copy" data-action="copy" title="Copy Password">

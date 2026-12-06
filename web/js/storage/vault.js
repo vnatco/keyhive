@@ -1918,7 +1918,10 @@ const Vault = {
             };
 
             if (!theirs || content(mine) !== content(theirs)) {
-                mine.name = `${mine.name || 'Untitled'} (conflict copy)`;
+                // The title field differs by type (a note's is its label): renaming
+                // `name` on those left the copy looking identical to the original
+                const titleField = Utils.getItemTitleField(localItem.item_type, mine);
+                mine[titleField] = `${Utils.getItemTitle(localItem.item_type, mine)} (conflict copy)`;
                 await this.createItem(localItem.item_type, mine, localItem.folder_id, { localOnly: true });
             }
         }

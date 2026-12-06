@@ -3205,6 +3205,24 @@ input:checked + .toggle-switch::before {
     white-space: nowrap;
 }
 
+/* The website (and its separator) on a password card: shown from tablet width up.
+   On a phone the line holds the username and the 2FA code only, like before the
+   website was ever shown; the item's page still has the website. */
+.card-website {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-width: 0;
+    flex-shrink: 1;
+}
+
+@media (max-width: 767px) {
+    .card-website,
+    .card-subtitle.website-only {
+        display: none;
+    }
+}
+
 .card-website-link {
     color: var(--color-accent);
     text-decoration: none;

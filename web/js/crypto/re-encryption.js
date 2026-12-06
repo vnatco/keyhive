@@ -11,7 +11,8 @@
  *   falls back to delete-DB + logout only if restore fails
  * - Merge-on-write: only encrypted fields are merged into existing records
  * - All crypto happens in the Web Worker via CryptoAPI.reEncryptWithNewKey()
- * - Files are re-encrypted one by one with progress tracking
+ * - Files (file items and files attached to password items) are re-encrypted
+ *   one by one with progress tracking
  *
  * UI layer lives in SettingsBase.performReEncryption() (base.js)
  */
@@ -120,13 +121,14 @@ const ReEncryption = {
                 return { success: false, error: 'Operation cancelled' };
             }
 
-            // Step 3: Download and decrypt files BEFORE key switch (cloud only)
+            // Step 3: Download and decrypt stored files BEFORE key switch (cloud only)
             let decryptedFiles = [];
-            const fileItems = vaultData.items.filter(i => i.item_type === 'file');
-
-            if (!isLocalMode && fileItems.length > 0) {
-                this._progress('files', 20, `Downloading ${fileItems.length} files...`);
-                decryptedFiles = await this._downloadAndDecryptFiles(fileItems);
+            if (!isLocalMode) {
+                const fileItems = await this._itemsWithStoredFiles(vaultData.items);
+                if (fileItems.length > 0) {
+                    this._progress('files', 20, `Downloading ${fileItems.length} files...`);
+                    decryptedFiles = await this._downloadAndDecryptFiles(fileItems);
+                }
             }
 
             if (this._aborted) {
@@ -544,6 +546,38 @@ const ReEncryption = {
                 throw e;
             }
         }
+    },
+
+    /**
+     * The items whose file content is stored on the server, under the item's ID and
+     * encrypted with the vault key: every file item, and every password item with a
+     * file attached (attached_file, ViewPage.saveAttachmentFromPopup). Leaving the
+     * attachments out kept them under the old key: unreadable after the change.
+     * Whether a password item has one is only in its encrypted data, so it is
+     * decrypted here with the current (old) key. A failure throws before the key
+     * switch, so nothing has changed; the worker's re-encryption would fail on the
+     * same item anyway.
+     */
+    async _itemsWithStoredFiles(items) {
+        const withFiles = [];
+        for (const item of items) {
+            if (item.item_type === 'file') {
+                withFiles.push(item);
+                continue;
+            }
+            if (item.item_type !== 'password' || !item.encrypted_data) continue;
+
+            let data;
+            try {
+                data = await CryptoAPI.decryptObject(item.encrypted_data);
+            } catch (e) {
+                throw new Error('An item in your vault could not be decrypted. Nothing was changed.');
+            }
+            if (data && data.attached_file) {
+                withFiles.push(item);
+            }
+        }
+        return withFiles;
     },
 
     /**
