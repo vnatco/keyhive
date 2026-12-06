@@ -1,6 +1,6 @@
 {
   "name": "keyhive",
-  "version": "1.4.7",
+  "version": "1.4.8",
   "description": "Zero-knowledge password manager with client-side encryption",
   "main": "main.js",
   "author": "KeyHive <contact@keyhive.app>",
@@ -49,7 +49,8 @@
     "linux": {
       "target": "deb",
       "icon": "icons",
-      "category": "Utility"
+      "category": "Utility",
+      "synopsis": "Zero-knowledge password manager"
     }
   },
   "devDependencies": {
